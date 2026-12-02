@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +124,79 @@ func (p Pool) guestSetDNS() string {
 	return guestSetDNSLinux
 }
 
+// guestReserveMacOS leaves $1 GB (10^9 bytes) free on a macOS guest's data
+// volume, where jobs run, as on GitHub's standard hosted runners. Tart can't
+// shrink a disk, so an APFS volume in the same container reserves the space
+// above that instead: a reserve takes its size from every other volume in
+// the container, and writes nothing. The volume is never mounted, so jobs
+// can't store files in it.
+const guestReserveMacOS = `set -eu
+target=$(($1 * 1000000000))
+avail() { echo $(($(df -kP /System/Volumes/Data | awk 'NR == 2 { print $4 }') * 1024)); }
+free=$(avail)
+if [ "$free" -lt "$target" ]; then
+  echo "EPH-RESERVE short=$((target - free))"
+  exit 0
+fi
+reserve=$((free - target))
+if [ "$reserve" -gt 0 ]; then
+  container=$(/usr/sbin/diskutil info -plist /System/Volumes/Data | /usr/bin/plutil -extract APFSContainerReference raw -o - -)
+  /usr/bin/sudo -n /usr/sbin/diskutil apfs addVolume "$container" APFS EphReserve -reserve "$reserve" -nomount >/dev/null
+fi
+echo "EPH-RESERVE free=$(avail) reserved=$reserve"
+`
+
+// guestReserveLinux gives a Linux guest a $2 MiB swap file, as GitHub's
+// Ubuntu runners have, and then leaves $1 GB (10^9 bytes) free on its root
+// filesystem, where jobs run. The space above that goes into a file that
+// fallocate marks allocated without writing it, made immutable so a job
+// can't delete it by accident. Either step is skipped when its value is 0.
+// A guest whose image already turns swap on keeps that swap, and a swap
+// file that can't be made is left out; either is logged.
+const guestReserveLinux = `set -eu
+target=$(($1 * 1000000000))
+if [ "$2" -gt 0 ]; then
+  if [ -n "$(/usr/sbin/swapon --noheadings --show=NAME)" ]; then
+    echo "EPH-RESERVE swap kept"
+  elif ! { /usr/bin/sudo -n fallocate -l "${2}MiB" /swapfile &&
+    /usr/bin/sudo -n chmod 0600 /swapfile &&
+    /usr/bin/sudo -n mkswap /swapfile >/dev/null &&
+    /usr/bin/sudo -n swapon /swapfile; }; then
+    echo "EPH-RESERVE swap failed"
+    /usr/bin/sudo -n rm -f /swapfile
+  fi
+fi
+[ "$target" -gt 0 ] || exit 0
+avail() { df -B1 --output=avail / | tail -n 1 | tr -d ' '; }
+free=$(avail)
+if [ "$free" -lt "$target" ]; then
+  echo "EPH-RESERVE short=$((target - free))"
+  exit 0
+fi
+reserve=$((free - target))
+if [ "$reserve" -gt 0 ]; then
+  /usr/bin/sudo -n install -d -m 0700 /var/lib/eph-reserve
+  /usr/bin/sudo -n fallocate -l "$reserve" /var/lib/eph-reserve/reserve
+  /usr/bin/sudo -n chmod 0000 /var/lib/eph-reserve/reserve
+  /usr/bin/sudo -n chattr +i /var/lib/eph-reserve/reserve
+fi
+echo "EPH-RESERVE free=$(avail) reserved=$reserve"
+`
+
+// guestReserve is the command that sizes the pool's guests' free disk and
+// swap like GitHub's standard hosted runners, or nil when the pool turns
+// both off.
+func (p Pool) guestReserve() []string {
+	free, swap := strconv.Itoa(p.freeDiskGB()), strconv.Itoa(p.swapMB())
+	switch {
+	case p.isMacOS() && p.freeDiskGB() > 0:
+		return []string{"/bin/sh", "-c", guestReserveMacOS, "eph", free}
+	case !p.isMacOS() && (p.freeDiskGB() > 0 || p.swapMB() > 0):
+		return []string{"/bin/sh", "-c", guestReserveLinux, "eph", free, swap}
+	}
+	return nil
+}
+
 // runVM takes a runner from capacity to teardown. It never returns until the
 // VM is deleted and its registration is gone.
 func (c *poolController) runVM(ctx context.Context, r *runner) {
@@ -212,6 +286,20 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 	if len(c.pool.DNS) > 0 {
 		if _, err := c.tart.Exec(ctx, r.name, nil, append([]string{"/bin/sh", "-c", c.pool.guestSetDNS(), "eph"}, c.pool.DNS...)...); err != nil {
 			return fmt.Errorf("set guest DNS: %w", err)
+		}
+	}
+	// A guest left with more free disk or less swap than asked still runs
+	// its job: a workflow that checks its runner sees the difference.
+	if argv := c.pool.guestReserve(); argv != nil {
+		out, err := c.tart.Exec(ctx, r.name, nil, argv...)
+		vmLog.Write(out)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			log.Warn("Failed to reserve disk space", slog.Any("error", err))
+		} else {
+			log.Info("Sized guest disk and swap", slog.String("result", strings.TrimSpace(string(out))))
 		}
 	}
 

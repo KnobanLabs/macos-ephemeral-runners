@@ -100,8 +100,16 @@ type Pool struct {
 	MemoryMB int    `toml:"memory_mb"`
 	// DiskGB grows the VM's disk; 0 keeps the image's size. Clones are
 	// copy-on-write, so this costs only what jobs actually write.
-	DiskGB     int `toml:"disk_gb"`
-	MaxRunners int `toml:"max_runners"`
+	DiskGB int `toml:"disk_gb"`
+	// FreeDiskGB is the free disk space, in GB (10^9 bytes), a job finds
+	// when it starts; the space above it is reserved at boot. Unset means
+	// defaultFreeDiskGB and 0 turns it off.
+	FreeDiskGB *int `toml:"free_disk_gb"`
+	// SwapMB is the size, in MiB, of the swap file a Linux guest gets at
+	// boot. Unset means defaultSwapMB and 0 means none. macOS guests ignore
+	// it: they use macOS's dynamic swap, as GitHub's macOS runners do.
+	SwapMB     *int `toml:"swap_mb"`
+	MaxRunners int  `toml:"max_runners"`
 	// MinIdle keeps this many booted runners waiting for jobs. Each one
 	// holds its memory while idle.
 	MinIdle int `toml:"min_idle"`
@@ -131,6 +139,30 @@ func (p Pool) isolated() bool { return p.Network == "isolated" }
 
 // defaultGuestDNS is Cloudflare's and Google's public DNS.
 var defaultGuestDNS = []string{"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"}
+
+// defaultFreeDiskGB and defaultSwapMB match GitHub's standard hosted runners:
+// 14 GB of disk, and on Linux a 3 GiB swap file.
+const (
+	defaultFreeDiskGB = 14
+	defaultSwapMB     = 3072
+)
+
+// freeDiskGB is the pool's free_disk_gb, 0 when it is off.
+func (p Pool) freeDiskGB() int {
+	if p.FreeDiskGB == nil {
+		return 0
+	}
+	return *p.FreeDiskGB
+}
+
+// swapMB is the size of the guest's swap file, 0 for none. macOS guests
+// never get one.
+func (p Pool) swapMB() int {
+	if p.SwapMB == nil || p.isMacOS() {
+		return 0
+	}
+	return *p.SwapMB
+}
 
 // tartRunArgs are the pool's arguments for `tart run`.
 func (p Pool) tartRunArgs() []string {
@@ -235,6 +267,12 @@ func LoadDeployment(path string) (*Deployment, error) {
 		}
 		if p.DNS == nil && p.isolated() {
 			p.DNS = defaultGuestDNS
+		}
+		if p.FreeDiskGB == nil {
+			p.FreeDiskGB = new(defaultFreeDiskGB)
+		}
+		if p.SwapMB == nil {
+			p.SwapMB = new(defaultSwapMB)
 		}
 		if p.RunnerUser == "" {
 			p.RunnerUser = "admin"
@@ -343,6 +381,12 @@ func (d *Deployment) Validate() error {
 		}
 		if p.CPU <= 0 || p.MemoryMB <= 0 || p.MaxRunners <= 0 {
 			errs = append(errs, fmt.Errorf("pool %q: cpu, memory_mb and max_runners must be positive", p.Name))
+		}
+		if p.freeDiskGB() < 0 || p.SwapMB != nil && *p.SwapMB < 0 {
+			errs = append(errs, fmt.Errorf("pool %q: free_disk_gb and swap_mb must not be negative", p.Name))
+		}
+		if p.DiskGB > 0 && p.freeDiskGB() >= p.DiskGB {
+			errs = append(errs, fmt.Errorf("pool %q: free_disk_gb (%d) must be smaller than disk_gb (%d)", p.Name, p.freeDiskGB(), p.DiskGB))
 		}
 		if p.MinIdle < 0 || p.MinIdle > p.MaxRunners {
 			errs = append(errs, fmt.Errorf("pool %q: min_idle must be between 0 and max_runners", p.Name))

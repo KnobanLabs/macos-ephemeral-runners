@@ -90,21 +90,39 @@ The example pools give each VM the vCPUs and memory of GitHub's
 [standard hosted runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 for a private repository, so a job that fits one fits the other:
 
-| Pool | Like | vCPU | Memory | Disk |
-|---|---|---|---|---|
-| macOS | `macos-latest` (arm64) | 3 | 7 GB | the image's, 140 GB |
-| Ubuntu | `ubuntu-24.04-arm` | 2 | 8 GB | 80 GB (`disk_gb`) |
+| Pool | Like | vCPU | Memory | Disk | Swap |
+|---|---|---|---|---|---|
+| macOS | `macos-latest` (arm64) | 3 | 7 GB | 14 GB free at job start (reserved) | dynamic, as macOS has |
+| Ubuntu | `ubuntu-24.04-arm` | 2 | 8 GB | 14 GB free at job start (reserved) | 3 GB (`swap_mb`) |
 
-GitHub lists 14 GB of disk for both. Tart can grow an image's disk but not
-shrink it, and both images are larger than that already, so disks stay as
-they are. Clones are copy-on-write, so a large disk costs the Mac only what a
-job writes.
+GitHub lists 14 GB of disk for both, so every pool leaves a job 14 GB free
+(`free_disk_gb`; 0 turns it off). The disks themselves can't be that small:
+Tart can grow an image's disk but not shrink it, both images are larger than
+that already, and the space an image uses changes with every rebuild. So each
+VM keeps its disk (the image's 140 GB for macOS, 80 GB from `disk_gb` for
+Ubuntu) and reserves the space above 14 GB when it boots, before its runner
+starts:
+
+- **macOS:** an APFS volume, `EphReserve`, in the data volume's container,
+  with that space as its reserve. It is never mounted, so nothing is stored
+  in it.
+- **Ubuntu:** first a 3 GB `/swapfile`, as GitHub's Ubuntu runners have
+  (unless the image already turns swap on), then a file,
+  `/var/lib/eph-reserve/reserve`, that holds the space without writing it.
+
+Neither writes the space, so the reservation takes no time and costs the Mac
+nothing: clones are copy-on-write, and a large disk costs the Mac only what a
+job writes. Each VM logs `EPH-RESERVE free=<bytes> reserved=<bytes>` in the
+controller's log, or `EPH-RESERVE short=<bytes>` when its disk already had
+less free than that. A job with sudo could release the space, as a job on
+GitHub's runners can free some up, and the job runs even if the reservation
+failed.
 
 Matching covers counts, not speed: a vCPU here runs on your Mac's cores,
 which other VMs share (see [Capacity](#capacity)) and which may be faster or
 slower than the M1 cores (macOS) or the server cores (Linux) GitHub uses. A job whose timing depends on CPU speed can still pass
-on one and fail on the other. Set `cpu` and `memory_mb` per pool to size VMs
-differently.
+on one and fail on the other. Set `cpu`, `memory_mb`, `free_disk_gb` and
+`swap_mb` per pool to size VMs differently.
 
 ## What lives where
 
@@ -395,7 +413,7 @@ what fits wait in GitHub's queue.
 ```bash
 tail -f ~/Library/Logs/ephemeral-runners.log              # controller log
 tart list                                                 # eph-* VMs are live jobs
-~/.local/bin/ephemeral-runners check                      # config, keys, images, budget
+~/.local/bin/ephemeral-runners check                      # config, pools, keys, images, budget
 launchctl kickstart -k gui/$(id -u)/local.ephemeral-runners   # restart
 ./scripts/install.sh <path/to/deployment.toml>           # add a deployment or apply changes
 ./scripts/remove-deployment.sh <name>                     # retire one deployment
