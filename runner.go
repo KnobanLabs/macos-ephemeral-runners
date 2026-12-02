@@ -150,12 +150,15 @@ echo "EPH-RESERVE free=$(avail) reserved=$reserve"
 // Ubuntu runners have, and then leaves $1 GB (10^9 bytes) free on its root
 // filesystem, where jobs run. The space above that goes into a file that
 // fallocate marks allocated without writing it, made immutable so a job
-// can't delete it by accident. Either step is skipped when its value is 0,
-// and a swap file that can't be made is logged and left out.
+// can't delete it by accident. Either step is skipped when its value is 0.
+// A guest whose image already turns swap on keeps that swap, and a swap
+// file that can't be made is left out; either is logged.
 const guestReserveLinux = `set -eu
 target=$(($1 * 1000000000))
-if [ "$2" -gt 0 ] && [ ! -e /swapfile ]; then
-  if ! { /usr/bin/sudo -n fallocate -l "${2}MiB" /swapfile &&
+if [ "$2" -gt 0 ]; then
+  if [ -n "$(/usr/sbin/swapon --noheadings --show=NAME)" ]; then
+    echo "EPH-RESERVE swap kept"
+  elif ! { /usr/bin/sudo -n fallocate -l "${2}MiB" /swapfile &&
     /usr/bin/sudo -n chmod 0600 /swapfile &&
     /usr/bin/sudo -n mkswap /swapfile >/dev/null &&
     /usr/bin/sudo -n swapon /swapfile; }; then
@@ -296,7 +299,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 		if err != nil {
 			log.Warn("Failed to reserve disk space", slog.Any("error", err))
 		} else {
-			log.Info("Reserved disk space", slog.String("result", strings.TrimSpace(string(out))))
+			log.Info("Sized guest disk and swap", slog.String("result", strings.TrimSpace(string(out))))
 		}
 	}
 

@@ -73,12 +73,12 @@ func TestGuestReserveArgs(t *testing.T) {
 	}
 }
 
-// guestDisk is the guest runReserve simulates: avail bytes free, maybe a
-// /swapfile already, and a tool that fails.
+// guestDisk is the guest runReserve simulates: avail bytes free, maybe swap
+// already on, and a tool that fails.
 type guestDisk struct {
-	avail      int64
-	swapExists bool
-	fail       string
+	avail  int64
+	swapOn bool
+	fail   string
 }
 
 // runReserve runs a guest reserve script with stand-ins for the tools it
@@ -92,20 +92,16 @@ func runReserve(t *testing.T, script, df string, disk guestDisk, args ...string)
 	if err := os.WriteFile(state, []byte(strconv.FormatInt(disk.avail, 10)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if disk.swapExists {
-		if err := os.WriteFile(filepath.Join(dir, "swapfile"), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	stubs := map[string]string{
 		"df":        df,
 		"fallocate": `case $2 in *MiB) n=$((${2%MiB} * 1048576)) ;; *) n=$2 ;; esac; echo $(($(cat "$STATE") - n)) > "$STATE"`,
 		"diskutil":  `if [ "$1" = apfs ]; then echo $(($(cat "$STATE") - $7)) > "$STATE"; else echo '<plist/>'; fi`,
 		"plutil":    `cat > /dev/null; echo disk3`,
+		"swapon":    `[ "$1" != --noheadings ] || [ -z "$SWAP_ON" ] || echo /swap.img`,
 		// Only the swap file is ever removed.
 		"rm": `echo $(($(cat "$STATE") + 3221225472)) > "$STATE"`,
 	}
-	for _, name := range []string{"chmod", "mkswap", "swapon", "install", "chattr"} {
+	for _, name := range []string{"chmod", "mkswap", "install", "chattr"} {
 		stubs[name] = ""
 	}
 	// Each stand-in records itself when done, so the two ends of a pipe are
@@ -119,12 +115,15 @@ func runReserve(t *testing.T, script, df string, disk guestDisk, args ...string)
 	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexport SUDO='sudo '\nexec \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The scripts name their tools by absolute path, and /swapfile may be a
-	// real one, as on GitHub's Ubuntu runners.
+	// The scripts name some tools by absolute path.
 	script = strings.NewReplacer("/usr/bin/sudo", "sudo", "/usr/sbin/diskutil", "diskutil", "/usr/bin/plutil", "plutil",
-		"/swapfile", filepath.Join(dir, "swapfile")).Replace(script)
+		"/usr/sbin/swapon", "swapon").Replace(script)
+	swapOn := ""
+	if disk.swapOn {
+		swapOn = "yes"
+	}
 	cmd := exec.Command("/bin/sh", append([]string{"-c", script, "eph"}, args...)...)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STATE="+state, "CALLS="+calls, "FAIL="+disk.fail)
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STATE="+state, "CALLS="+calls, "FAIL="+disk.fail, "SWAP_ON="+swapOn)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("script failed: %v\n%s", err, out)
@@ -167,6 +166,7 @@ echo "/dev/disk3s5 1 1 $(($(cat "$STATE") / 1024)) 1% 1 1 1% /System/Volumes/Dat
 func TestGuestReserveLinux(t *testing.T) {
 	df := `echo '        Avail'; echo " $(cat "$STATE")"`
 	swap := []string{
+		"swapon --noheadings --show=NAME",
 		"sudo fallocate -l 3072MiB /swapfile",
 		"sudo chmod 0600 /swapfile",
 		"sudo mkswap /swapfile",
@@ -193,8 +193,9 @@ func TestGuestReserveLinux(t *testing.T) {
 		// runners: 61 GB less 3 GiB, less 14 GB.
 		{"both", guestDisk{avail: 61_000_000_000}, []string{"14", "3072"},
 			"EPH-RESERVE free=14000000000 reserved=43778774528\n", append(slices.Clone(swap), reserve("43778774528")...)},
-		{"a swap file already there", guestDisk{avail: 61_000_000_000, swapExists: true}, []string{"14", "3072"},
-			"EPH-RESERVE free=14000000000 reserved=47000000000\n", reserve("47000000000")},
+		{"swap already on", guestDisk{avail: 61_000_000_000, swapOn: true}, []string{"14", "3072"},
+			"EPH-RESERVE swap kept\nEPH-RESERVE free=14000000000 reserved=47000000000\n",
+			append([]string{"swapon --noheadings --show=NAME"}, reserve("47000000000")...)},
 		{"no swap file to be had", guestDisk{avail: 61_000_000_000, fail: "swapon"}, []string{"14", "3072"},
 			"EPH-RESERVE swap failed\nEPH-RESERVE free=14000000000 reserved=47000000000\n",
 			append(append(slices.Clone(swap), "sudo rm -f /swapfile"), reserve("47000000000")...)},

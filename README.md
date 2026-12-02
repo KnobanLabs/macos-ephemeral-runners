@@ -106,9 +106,9 @@ starts:
 - **macOS:** an APFS volume, `EphReserve`, in the data volume's container,
   with that space as its reserve. It is never mounted, so nothing is stored
   in it.
-- **Ubuntu:** first a 3 GB `/swapfile`, as GitHub's Ubuntu runners have,
-  then a file, `/var/lib/eph-reserve/reserve`, that holds the space without
-  writing it.
+- **Ubuntu:** first a 3 GB `/swapfile`, as GitHub's Ubuntu runners have
+  (unless the image already turns swap on), then a file,
+  `/var/lib/eph-reserve/reserve`, that holds the space without writing it.
 
 Neither writes the space, so the reservation takes no time and costs the Mac
 nothing: clones are copy-on-write, and a large disk costs the Mac only what a
