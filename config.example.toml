@@ -48,6 +48,9 @@ image = "ghcr.io/cirruslabs/macos-tahoe-xcode:latest"
 # Hosted macOS arm64 (macos-latest): 3 vCPU (M1), 7 GB.
 cpu = 3
 memory_mb = 7168
+# Free disk at job start, in GB, like the hosted runners (the default; 0
+# turns it off). The space above it is reserved when the VM boots.
+# free_disk_gb = 14
 max_runners = 2
 # Booted VMs kept waiting for jobs. Skips the ~30 s macOS boot, but each
 # one holds its memory and CPU while idle.
@@ -70,6 +73,10 @@ image = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 cpu = 2
 memory_mb = 8192
 disk_gb = 80
+# 14 GB free at job start and a 3 GB swap file, like the hosted runners
+# (the defaults; 0 turns either off).
+# free_disk_gb = 14
+# swap_mb = 3072
 # An upper bound; the host budget usually limits concurrency first.
 max_runners = 16
 min_idle = 0

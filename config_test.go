@@ -265,3 +265,38 @@ func TestGuestSetDNSPerOS(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolFreeDiskAndSwap(t *testing.T) {
+	cfg, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": deploymentTOML("https://github.com/acme")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac, linux := cfg.Deployments[0].Pools[0], cfg.Deployments[0].Pools[1]
+	if mac.freeDiskGB() != 14 || mac.swapMB() != 0 {
+		t.Errorf("macOS pool defaults: free_disk_gb %d, swap_mb %d; want 14 and none", mac.freeDiskGB(), mac.swapMB())
+	}
+	if linux.freeDiskGB() != 14 || linux.swapMB() != 3072 {
+		t.Errorf("Linux pool defaults: free_disk_gb %d, swap_mb %d; want 14 and 3072", linux.freeDiskGB(), linux.swapMB())
+	}
+
+	body := strings.Replace(deploymentTOML("https://github.com/acme"), "max_runners = 8\n", "max_runners = 8\nfree_disk_gb = 0\nswap_mb = 0\n", 1)
+	cfg, err = LoadConfig(writeConfigDir(t, "", map[string]string{"acme": body}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := cfg.Deployments[0].Pools[1]; p.freeDiskGB() != 0 || p.swapMB() != 0 || p.guestReserve() != nil {
+		t.Errorf("0 should turn both off, got free_disk_gb %d, swap_mb %d, step %q", p.freeDiskGB(), p.swapMB(), p.guestReserve())
+	}
+
+	for snippet, want := range map[string]string{
+		"free_disk_gb = -1\n":               "must not be negative",
+		"swap_mb = -1\n":                    "must not be negative",
+		"disk_gb = 14\n":                    "free_disk_gb (14) must be smaller than disk_gb (14)",
+		"disk_gb = 30\nfree_disk_gb = 30\n": "free_disk_gb (30) must be smaller than disk_gb (30)",
+	} {
+		body := strings.Replace(deploymentTOML("https://github.com/acme"), "max_runners = 8\n", "max_runners = 8\n"+snippet, 1)
+		if _, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": body})); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: expected %q, got %v", snippet, want, err)
+		}
+	}
+}

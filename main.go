@@ -294,6 +294,12 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		return err
 	}
 	logBudget(log, cfg, budget)
+	for _, d := range cfg.Deployments {
+		for _, p := range d.Pools {
+			log.Info("Pool", slog.String("deployment", d.Name), slog.String("name", p.Name),
+				slog.Int("cpu", p.CPU), slog.Int("memoryMB", p.MemoryMB), slog.Int("freeDiskGB", p.freeDiskGB()), slog.Int("swapMB", p.swapMB()))
+		}
+	}
 	if err := checkImages(ctx, cfg, tart); err != nil {
 		return err
 	}
