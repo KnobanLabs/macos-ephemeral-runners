@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,13 +86,19 @@ func (t *Tart) Start(name string, extraArgs []string, log io.Writer) (<-chan err
 	// A log that isn't a file reaches Tart through a pipe, which a process
 	// Tart started, such as Softnet, can hold open after Tart exits. Wait
 	// stops waiting for it soon after, so the channel still says when the VM
-	// is gone.
+	// is gone. Tart that exited cleanly still reports no error.
 	cmd.WaitDelay = startWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tart run: %w", err)
 	}
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		exited <- err
+	}()
 	return exited, nil
 }
 

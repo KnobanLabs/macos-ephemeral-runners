@@ -77,6 +77,38 @@ func TestVMLogCapBoundary(t *testing.T) {
 	}
 }
 
+// A log that can't be written, as on a full disk, never fails the writer:
+// Tart's output would otherwise lose its pipe and Tart would die with it.
+func TestVMLogWriteErrorIgnored(t *testing.T) {
+	const limit = 200
+	var logs bytes.Buffer
+	out := &shortWriter{}
+	w := &cappedWriter{w: out, limit: limit, log: slog.New(slog.NewTextHandler(&logs, nil))}
+	for range 20 {
+		if n, err := w.Write(bytes.Repeat([]byte("f"), 30)); n != 30 || err != nil {
+			t.Fatalf("Write = %d, %v; want all taken, no error", n, err)
+		}
+	}
+	if out.n > limit {
+		t.Errorf("wrote %d bytes, over the %d cap", out.n, limit)
+	}
+	if n := strings.Count(logs.String(), "Failed to write"); n != 1 {
+		t.Errorf("write failure logged %d times, want once:\n%s", n, logs.String())
+	}
+	if n := strings.Count(logs.String(), "reached its cap"); n != 1 {
+		t.Errorf("cap logged %d times, want once:\n%s", n, logs.String())
+	}
+}
+
+// shortWriter takes half of each write and fails the rest, as a disk that
+// fills mid-write does.
+type shortWriter struct{ n int }
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	w.n += len(p) / 2
+	return len(p) / 2, syscall.ENOSPC
+}
+
 // The cap belongs to the VM log alone: a watchWriter writing anywhere else
 // still writes everything.
 func TestWatchWriterNotCapped(t *testing.T) {
@@ -167,7 +199,7 @@ func checkCappedLog(t *testing.T, path string, logs *bytes.Buffer) {
 
 // Tart's output reaches a capped log through a pipe. A process Tart started
 // that outlives it keeps that pipe open; Start still reports Tart's exit soon
-// after.
+// after, as clean when it was.
 func TestStartReportsExitWhileChildHoldsOutput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -189,7 +221,10 @@ func TestStartReportsExitWhileChildHoldsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-exited:
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("Tart exited cleanly, but Start reported %v", err)
+		}
 	case <-time.After(startWaitDelay + 20*time.Second):
 		t.Fatal("Start didn't report Tart's exit while its child held the output open")
 	}
