@@ -275,7 +275,10 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 		vmLog.Close()
 		os.Remove(vmLog.Name())
 	}()
-	exited, err := c.tart.Start(r.name, c.pool.tartRunArgs(), vmLog)
+	// Everything written to the VM's log goes through vmOut, which caps it:
+	// the job controls much of what the VM, its commands and its runner print.
+	vmOut := &cappedWriter{w: vmLog, limit: vmLogMax, log: log}
+	exited, err := c.tart.Start(r.name, c.pool.tartRunArgs(), vmOut)
 	if err != nil {
 		return err
 	}
@@ -292,7 +295,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 	// its job: a workflow that checks its runner sees the difference.
 	if argv := c.pool.guestReserve(); argv != nil {
 		out, err := c.tart.Exec(ctx, r.name, nil, argv...)
-		vmLog.Write(out)
+		vmOut.Write(out)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -324,7 +327,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 	}()
 
 	ready := make(chan struct{})
-	runnerOut := &watchWriter{w: vmLog, needle: []byte("Listening for Jobs"), found: ready}
+	runnerOut := &watchWriter{w: vmOut, needle: []byte("Listening for Jobs"), found: ready}
 	runnerExited, err := c.tart.ExecAsync(r.name, strings.NewReader(jit.EncodedJITConfig+"\n"), runnerOut,
 		"sh", "-c", guestLauncher, "eph", c.pool.RunnerDir, c.pool.RunnerUser)
 	if err != nil {
