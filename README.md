@@ -252,8 +252,9 @@ afterwards, so workflows don't change when the Mac or the maintainer does.
 
    It runs 3 jobs per pool and fails if any job sees another's files. A
    label that several Macs share sends the jobs to any of them, so the test
-   then covers that size, not one Mac. Afterwards `tart list` shows no `eph-*` VMs, and the org's Settings →
-   Actions → Runners page lists no leftover runners.
+   then covers that size, not one Mac. Afterwards `tart list` shows no
+   `eph-*` VMs, and the org's Settings → Actions → Runners page lists no
+   leftover runners.
 
 ### Creating the GitHub App
 
@@ -348,8 +349,9 @@ Install each deployment; the one controller serves them all:
 4. If repurposing the old Mac: `rm -rf ~/.tart ~/.config/ephemeral-runners ~/.local/bin/ephemeral-runners`.
 
 **To a new org:** [create the GitHub App](#creating-the-github-app) there, add
-a deployment config for it, and install it alongside the old one. Keep the old pools' labels (or names, for pools without labels) if
-workflows already use them. When the old org no longer needs the runners,
+a deployment config for it, and install it alongside the old one. Keep the
+old pools' labels (or names, for pools without labels) if workflows already
+use them. When the old org no longer needs the runners,
 `./scripts/remove-deployment.sh <old>` and delete its GitHub App.
 
 **To a new maintainer:** nothing belongs to the previous person. The new
