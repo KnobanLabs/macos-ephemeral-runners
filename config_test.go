@@ -78,7 +78,7 @@ vcpu_budget = 16
 	if got := cfg.Deployments[1].Pools[1].RunnerDir; got != "/home/admin/actions-runner" {
 		t.Fatalf("runner dir default = %s", got)
 	}
-	b, err := cfg.ResolveBudget()
+	b, err := cfg.ResolveBudget(nil)
 	if err != nil || b.MemoryMB != 20000 || b.VCPUs != 16 {
 		t.Fatalf("budget = %+v, %v", b, err)
 	}
@@ -110,7 +110,7 @@ func TestBudgetMustFitEveryPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.ResolveBudget(); err == nil || !strings.Contains(err.Error(), "acme/mac") {
+	if _, err := cfg.ResolveBudget(nil); err == nil || !strings.Contains(err.Error(), "acme/mac") {
 		t.Fatalf("expected the 8 GB macOS pool not to fit, got %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -123,6 +124,36 @@ func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
 		return nil, fmt.Errorf("parse tart list: %w", err)
 	}
 	return vms, nil
+}
+
+// ImageSize reads a VM's or image's disk size and the space it takes on
+// this Mac, in bytes, from `tart get`, which reports both in GB of 10^9
+// bytes. The space taken is the disk size when Tart doesn't report it.
+func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, err error) {
+	out, err := t.run(ctx, nil, "get", name, "--format", "json")
+	if err != nil {
+		return 0, 0, err
+	}
+	var info struct {
+		Disk *int64          `json:"Disk"`
+		Size json.RawMessage `json:"Size"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return 0, 0, fmt.Errorf("parse tart get: %w", err)
+	}
+	if info.Disk == nil || *info.Disk <= 0 {
+		return 0, 0, fmt.Errorf("tart get %s reports no disk size", name)
+	}
+	disk = *info.Disk * 1_000_000_000
+	// Size is a string such as "17.234" in Tart's JSON.
+	var size string
+	if json.Unmarshal(info.Size, &size) != nil {
+		size = string(info.Size)
+	}
+	if gb, err := strconv.ParseFloat(size, 64); err == nil && gb > 0 {
+		return disk, int64(math.Round(gb * 1e9)), nil
+	}
+	return disk, disk, nil
 }
 
 func tartHome() string {

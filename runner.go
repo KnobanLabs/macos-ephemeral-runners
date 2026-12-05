@@ -34,6 +34,8 @@ type runner struct {
 	name     string
 	cancel   context.CancelFunc
 	finished chan struct{} // closed once the VM is gone
+	// request is the VM's place in the host's queue.
+	request *hostRequest
 
 	mu        sync.Mutex
 	state     runnerState
@@ -228,15 +230,21 @@ func (c *poolController) runVM(ctx context.Context, r *runner) {
 }
 
 func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner) error {
-	lease, err := c.host.Acquire(ctx, c.pool.MemoryMB, c.pool.CPU, c.pool.isMacOS())
+	lease, err := c.host.Wait(ctx, r.request)
 	if err != nil {
 		return err
 	}
 	defer c.host.Release(lease)
+	// Pulling the image again while this VM waited can have grown its disk
+	// past what it was charged; it then goes back for the next poll to
+	// charge afresh.
+	if need := c.demand(ctx); need.DiskBytes > lease.need.DiskBytes {
+		return fmt.Errorf("the image's disk grew to %s while this VM waited, past the %s it was charged", need, lease.need)
+	}
 
 	// The check at startup isn't enough: a Softnet upgraded while the
 	// controller runs has lost its setuid bit, and every VM would boot only
-	// to fail. It comes after Acquire, which can wait for hours.
+	// to fail. It comes after the host's grant, which can take hours.
 	if c.pool.isolated() {
 		if err := CheckSoftnet(); err != nil {
 			return err

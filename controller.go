@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -25,6 +26,12 @@ type poolController struct {
 	jobTimeout time.Duration
 	logDir     string
 	owner      string
+	// key names the pool to the host: <deployment>/<pool>.
+	key        string
+	hostConfig HostConfig
+	// imageBytes is the image's disk size last read, charged when Tart
+	// can't tell it afresh.
+	imageBytes atomic.Int64
 
 	client   *scaleset.Client
 	scaleSet *scaleset.RunnerScaleSet
@@ -36,11 +43,24 @@ type poolController struct {
 
 	// runnersCtx outlives listener reconnects; canceling it destroys VMs.
 	runnersCtx context.Context
+	// startVM, when set, replaces runVM, for tests.
+	startVM func(ctx context.Context, r *runner)
+
+	// The listener goroutine alone uses these: capacityOut is its current
+	// listener, advertised what it last told GitHub, and tooBig whether
+	// the pool's VM last failed to fit an empty host.
+	capacityOut capacitySetter
+	advertised  int
+	tooBig      bool
 
 	mu      sync.Mutex
 	runners map[string]*runner
 	wg      sync.WaitGroup
 }
+
+// capacitySetter is the listener's SetMaxRunners: how many jobs GitHub may
+// assign the scale set, sent with each long poll.
+type capacitySetter interface{ SetMaxRunners(count int) }
 
 var _ listener.Scaler = (*poolController)(nil)
 
@@ -123,12 +143,13 @@ func (c *poolController) listenOnce(ctx context.Context) error {
 
 	l, err := listener.New(session, listener.Config{
 		ScaleSetID: c.scaleSet.ID,
-		MaxRunners: c.pool.MaxRunners,
+		MaxRunners: c.capacity(c.demand(ctx)),
 		Logger:     c.listenerLog.With(slog.String("pool", c.pool.Name)),
 	})
 	if err != nil {
 		return err
 	}
+	c.capacityOut = l
 	c.log.Info("Listening for jobs", slog.Int("scaleSetID", c.scaleSet.ID))
 	return l.Run(ctx, c)
 }
@@ -156,14 +177,79 @@ func (c *poolController) HandleJobCompleted(ctx context.Context, j *scaleset.Job
 	return nil
 }
 
+// HandleDesiredRunnerCount runs before every long poll, which sends GitHub
+// the capacity it leaves behind.
 func (c *poolController) HandleDesiredRunnerCount(ctx context.Context, assigned int) (int, error) {
-	desired := min(c.pool.MaxRunners, c.pool.MinIdle+assigned)
-	c.reconcile(ctx, desired)
+	need := c.demand(ctx)
+	desired := min(c.capacity(need), c.pool.MinIdle+assigned)
+	c.reconcile(ctx, desired, need)
+	c.advertise(c.capacity(need), need)
 	return desired, nil
 }
 
+// demand is what one of the pool's VMs takes from the host now. With a disk
+// budget, the image's size is read afresh each time, since pulling an image
+// again can change its disk.
+func (c *poolController) demand(ctx context.Context) Demand {
+	if c.hostConfig.DiskBudgetGB > 0 {
+		if size, _, err := c.tart.ImageSize(ctx, c.pool.Image); err != nil {
+			c.log.Warn("Can't tell the image's disk size; charging the size read before", slog.Any("error", err))
+		} else {
+			c.imageBytes.Store(size)
+		}
+	}
+	return c.hostConfig.Demand(c.pool, c.imageBytes.Load())
+}
+
+// capacity is how many jobs the pool takes from GitHub: one for each of its
+// runners, plus what the host adds (Host.Extra), within max_runners. A pool
+// whose VM can't fit even an empty host takes none, so its jobs stay in
+// GitHub's queue for other hosts.
+func (c *poolController) capacity(need Demand) int {
+	if !c.host.FitsEmpty(need) {
+		return 0
+	}
+	n := c.active() + c.host.Extra(c.key, need)
+	if c.pool.MaxRunners > 0 {
+		n = min(n, c.pool.MaxRunners)
+	}
+	return n
+}
+
+// advertise sets the capacity the next long poll sends.
+func (c *poolController) advertise(capacity int, need Demand) {
+	if c.capacityOut != nil {
+		c.capacityOut.SetMaxRunners(capacity)
+	}
+	if capacity != c.advertised {
+		c.log.Debug("Capacity", slog.Int("jobs", capacity))
+		c.advertised = capacity
+	}
+	if tooBig := !c.host.FitsEmpty(need); tooBig != c.tooBig {
+		c.tooBig = tooBig
+		if tooBig {
+			c.log.Error("The pool's VM can't fit even an empty host, so it takes no jobs", slog.String("vm", need.String()))
+		} else {
+			c.log.Info("The pool's VM fits the host again")
+		}
+	}
+}
+
+// active counts the pool's runners: waiting for room, booting, idle or busy.
+func (c *poolController) active() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, r := range c.runners {
+		if r.getState() != stateDone {
+			n++
+		}
+	}
+	return n
+}
+
 // reconcile starts or retires runners so their count matches demand.
-func (c *poolController) reconcile(ctx context.Context, desired int) {
+func (c *poolController) reconcile(ctx context.Context, desired int, need Demand) {
 	c.mu.Lock()
 	var pending, idle []*runner
 	active := 0
@@ -184,11 +270,14 @@ func (c *poolController) reconcile(ctx context.Context, desired int) {
 	case desired > active:
 		c.log.Info("Scaling up", slog.Int("active", active), slog.Int("desired", desired))
 		for range desired - active {
-			c.spawn()
+			c.spawn(need)
 		}
 	case desired < active:
 		surplus := active - desired
 		// Runners that haven't registered yet can go without asking GitHub.
+		// The newest go first: the oldest may be holding the host, and
+		// its time waited would go with it.
+		slices.SortFunc(pending, func(a, b *runner) int { return b.request.since.Compare(a.request.since) })
 		for _, r := range pending {
 			if surplus == 0 {
 				return
@@ -203,6 +292,7 @@ func (c *poolController) reconcile(ctx context.Context, desired int) {
 			c.log.Info("Scaling down", slog.String("runner", r.name), slog.String("state", "pending"))
 			r.setState(stateDone)
 			r.cancel()
+			c.host.Withdraw(r.request)
 			surplus--
 		}
 		// GitHub refuses to remove a runner it has just handed a job, which
@@ -226,7 +316,9 @@ func (c *poolController) reconcile(ctx context.Context, desired int) {
 	}
 }
 
-func (c *poolController) spawn() {
+// spawn starts a runner. Its VM is queued on the host before spawn returns,
+// so the capacity worked out next counts it.
+func (c *poolController) spawn(need Demand) {
 	suffix := make([]byte, 4)
 	_, _ = rand.Read(suffix)
 	name := vmName(c.prefix, c.deployment, c.pool.Name, hex.EncodeToString(suffix))
@@ -237,14 +329,19 @@ func (c *poolController) spawn() {
 		cancel:    cancel,
 		finished:  make(chan struct{}),
 		completed: make(chan struct{}),
+		request:   c.host.Request(c.key, need),
 	}
 	c.mu.Lock()
 	c.runners[name] = r
 	c.mu.Unlock()
 
+	run := c.runVM
+	if c.startVM != nil {
+		run = c.startVM
+	}
 	c.wg.Go(func() {
 		defer cancel()
-		c.runVM(ctx, r)
+		run(ctx, r)
 	})
 }
 

@@ -12,8 +12,24 @@
 # vcpu_budget = 28
 
 # Apple's Virtualization.framework allows at most 2 macOS guests per host,
-# across all deployments.
+# across all deployments. A macOS VM waiting for one never holds up Linux
+# VMs.
 max_macos_vms = 2
+
+# Memory charged to each VM on top of its pool's memory_mb, for its Tart and
+# Virtualization.framework processes. memory_budget_mb covers both, so it's
+# never overbooked.
+# vm_overhead_mb = 512
+
+# Any waiting VM that fits starts, oldest first, so small jobs pass a big one
+# that doesn't fit yet. Once a VM has waited this long, nothing else starts
+# until it fits. "0s" never holds. See "Capacity" in the README.
+# hold_after = "10m"
+
+# The disk, in GB of 10^9 bytes, all VMs together may grow to, each charged
+# its pool's disk_gb or its image's disk size, whichever is larger. 0
+# doesn't count disk. Set it on a Mac whose disk also serves anything else.
+# disk_budget_gb = 0
 
 # VMs named "<vm_prefix>-*" belong to this controller; leftovers are deleted
 # on startup.
