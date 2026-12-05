@@ -16,13 +16,21 @@ import (
 // no macOS VM longer than that plus the longest macOS job, its wait for a
 // macOS slot. The budgets and Apple's cap must hold throughout. Each seed
 // is another day.
+//
+// GitHub takes back a job whose runner hasn't come 5 and 10 minutes after
+// assigning it, and assigns it again within a second. The controller keeps
+// the waiting VM through that (takeBackGrace), so the host sees nothing,
+// which is the day above. The "restarted" days show what a VM that went and
+// came back would cost: its wait starting over at each take-back, a bound
+// 10 minutes longer.
 func TestHostDayOfJobs(t *testing.T) {
 	for seed := range uint64(20) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) { simulateDay(t, seed) })
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { simulateDay(t, seed, false) })
+		t.Run(fmt.Sprint(seed, "/restarted"), func(t *testing.T) { simulateDay(t, seed, true) })
 	}
 }
 
-func simulateDay(t *testing.T, seed uint64) {
+func simulateDay(t *testing.T, seed uint64, restarted bool) {
 	const (
 		holdAfter = 10 * time.Minute
 		longest   = 60 * time.Minute
@@ -119,6 +127,16 @@ func simulateDay(t *testing.T, seed uint64) {
 				v := &vm{req: h.Request(p.name, p.need), requested: now, run: p.queue[0]}
 				p.queue = p.queue[1:]
 				p.active = append(p.active, v)
+				if restarted {
+					for _, at := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
+						clk.AfterFunc(at, func() {
+							if !granted(v.req) {
+								h.Withdraw(v.req)
+								v.req = h.Request(p.name, p.need)
+							}
+						})
+					}
+				}
 			}
 		}
 		h.mu.Lock()
@@ -136,11 +154,16 @@ func simulateDay(t *testing.T, seed uint64) {
 	if len(waits) != jobs {
 		t.Fatalf("%d of %d jobs started", len(waits), jobs)
 	}
-	if limit := holdAfter + longest; worst > limit {
-		t.Errorf("a Linux VM waited %s on the host, past hold_after plus the longest job (%s)", worst, limit)
+	limit, limitMacOS := holdAfter+longest, holdAfter+2*longest
+	if restarted {
+		limit += 10 * time.Minute
+		limitMacOS += 10 * time.Minute
 	}
-	if limit := holdAfter + 2*longest; worstMacOS > limit {
-		t.Errorf("a macOS VM waited %s on the host, past its wait for a slot, hold_after and the longest job (%s)", worstMacOS, limit)
+	if worst > limit {
+		t.Errorf("a Linux VM waited %s on the host, past its bound (%s)", worst, limit)
+	}
+	if worstMacOS > limitMacOS {
+		t.Errorf("a macOS VM waited %s on the host, past its bound, its wait for a slot included (%s)", worstMacOS, limitMacOS)
 	}
 	holds := strings.Count(logs.String(), "Holding for")
 	if holds == 0 || passed == 0 {

@@ -70,6 +70,9 @@ func TestPoolScaleDownKeepsOldestWaiting(t *testing.T) {
 	h.mu.Lock()
 	oldest := h.waiting[0]
 	h.mu.Unlock()
+	// The surplus goes once it has lasted takeBackGrace.
+	c.HandleDesiredRunnerCount(ctx, 1)
+	clk.Advance(takeBackGrace)
 	if got, _ := c.HandleDesiredRunnerCount(ctx, 1); got != 1 {
 		t.Fatalf("desired %d, want 1", got)
 	}
@@ -82,12 +85,144 @@ func TestPoolScaleDownKeepsOldestWaiting(t *testing.T) {
 	if out.last != 1 {
 		t.Fatalf("capacity %d right after scaling down, want 1", out.last)
 	}
-	// Down to none: at once, the capacity is the one job in hand again.
+	// Down to none: once it goes, the capacity is at once the one job in
+	// hand again.
+	c.HandleDesiredRunnerCount(ctx, 0)
+	clk.Advance(takeBackGrace)
 	c.HandleDesiredRunnerCount(ctx, 0)
 	if out.last != 1 {
 		t.Fatalf("capacity %d with nothing waiting, want 1", out.last)
 	}
 	h.Release(blocker.lease)
+}
+
+// GitHub takes back a job whose runner hasn't come, then assigns it again
+// about a second later, 5 and 10 minutes after first assigning it. The VM
+// waiting for it keeps its place, so the hold still comes at hold_after from
+// the first assignment, not from the last re-assignment.
+func TestPoolTakeBackKeepsTheHold(t *testing.T) {
+	clk := newFakeClock()
+	logs := &syncBuffer{}
+	h := newHost(HostBudget{MemoryMB: 4608, VCPUs: 32, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.NewTextHandler(logs, nil)), clk)
+	h.Request("other", Demand{MemoryMB: 4608, CPU: 1}) // the host is full
+	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", CPU: 2, MemoryMB: 4096}, HostConfig{VMOverheadMB: 512})
+	ctx := context.Background()
+	c.HandleDesiredRunnerCount(ctx, 1) // the job in hand
+	h.mu.Lock()
+	first := h.waiting[0]
+	h.mu.Unlock()
+	for range 2 {
+		clk.Advance(5 * time.Minute)
+		c.HandleDesiredRunnerCount(ctx, 0) // taken back
+		clk.Advance(time.Second)
+		c.HandleDesiredRunnerCount(ctx, 1) // assigned again
+	}
+	h.mu.Lock()
+	waiting := append([]*hostRequest(nil), h.waiting...)
+	h.mu.Unlock()
+	if len(waiting) != 1 || waiting[0] != first {
+		t.Fatalf("waiting = %v, want the first request kept", waiting)
+	}
+	if !strings.Contains(logs.String(), "Holding for acme/small since 2026-01-05T00:10:00Z") {
+		t.Fatalf("the hold didn't come at hold_after from the first assignment:\n%s", logs.String())
+	}
+	// The second take-back came after the hold began, and didn't end it.
+	if strings.Contains(logs.String(), "Hold released") {
+		t.Fatalf("a take-back released the hold:\n%s", logs.String())
+	}
+}
+
+// The same for a macOS pool whose VM waits for a macOS guest: kept through
+// a take-back, it keeps its place ahead of a newer macOS request, and takes
+// the first guest that frees.
+func TestPoolTakeBackKeepsAMacOSPlace(t *testing.T) {
+	clk := newFakeClock()
+	h := newHost(HostBudget{MemoryMB: 1 << 20, VCPUs: 1000, MacOSVMs: 1}, 10*time.Minute, slog.New(slog.DiscardHandler), clk)
+	running := h.Request("other", mac) // the one macOS guest is taken
+	c, _, _ := testPool(t, h, Pool{Name: "mac", OS: "macos", CPU: 3, MemoryMB: 7168}, HostConfig{VMOverheadMB: 512})
+	ctx := context.Background()
+	c.HandleDesiredRunnerCount(ctx, 1) // the job in hand
+	h.mu.Lock()
+	first := h.waiting[0]
+	h.mu.Unlock()
+	clk.Advance(5 * time.Minute)
+	c.HandleDesiredRunnerCount(ctx, 0) // taken back
+	newer := h.Request("mac-other", mac)
+	clk.Advance(time.Second)
+	c.HandleDesiredRunnerCount(ctx, 1) // assigned again
+	h.Release(lease(t, running))
+	if !granted(first) || granted(newer) {
+		t.Fatal("the kept macOS VM lost its place to a newer macOS request")
+	}
+}
+
+// Each drop in demand gets its own grace. One job really goes a minute before
+// another's take-back: the first job's VM goes, and the second's keeps its
+// place and its hold.
+func TestPoolTakeBackAfterAnotherDrop(t *testing.T) {
+	clk := newFakeClock()
+	logs := &syncBuffer{}
+	h := newHost(HostBudget{MemoryMB: 4608, VCPUs: 32, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.NewTextHandler(logs, nil)), clk)
+	h.Request("other", Demand{MemoryMB: 4608, CPU: 1}) // the host is full
+	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", CPU: 2, MemoryMB: 4096}, HostConfig{VMOverheadMB: 512})
+	ctx := context.Background()
+	start := clk.Now()
+	c.HandleDesiredRunnerCount(ctx, 1) // job A in hand
+	h.mu.Lock()
+	a := h.waiting[0]
+	h.mu.Unlock()
+	clk.Advance(time.Minute)
+	c.spawn(c.demand(ctx)) // job B, over-assigned
+	c.HandleDesiredRunnerCount(ctx, 2)
+	clk.Advance(start.Add(8*time.Minute + 55*time.Second).Sub(clk.Now()))
+	c.HandleDesiredRunnerCount(ctx, 1) // B really goes
+	clk.Advance(50 * time.Second)
+	c.HandleDesiredRunnerCount(ctx, 1) // an idle poll, inside B's grace
+	clk.Advance(start.Add(10 * time.Minute).Sub(clk.Now()))
+	c.HandleDesiredRunnerCount(ctx, 0) // A taken back, past B's grace
+	clk.Advance(time.Second)
+	c.HandleDesiredRunnerCount(ctx, 1) // A assigned again
+	h.mu.Lock()
+	waiting := append([]*hostRequest(nil), h.waiting...)
+	h.mu.Unlock()
+	if len(waiting) != 1 || waiting[0] != a {
+		t.Fatalf("waiting = %v, want A's request alone", waiting)
+	}
+	if !strings.Contains(logs.String(), "Holding for acme/small since 2026-01-05T00:10:00Z") || strings.Contains(logs.String(), "Hold released") {
+		t.Fatalf("A's hold didn't come at 10 minutes and last:\n%s", logs.String())
+	}
+}
+
+// A job that really goes, taken back and not assigned again, lets its VM go
+// once takeBackGrace has passed; a job that comes after starts afresh.
+func TestPoolTakeBackPastGrace(t *testing.T) {
+	clk := newFakeClock()
+	h := newHost(HostBudget{MemoryMB: 4608, VCPUs: 32, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.DiscardHandler), clk)
+	h.Request("other", Demand{MemoryMB: 4608, CPU: 1})
+	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", CPU: 2, MemoryMB: 4096}, HostConfig{VMOverheadMB: 512})
+	ctx := context.Background()
+	c.HandleDesiredRunnerCount(ctx, 1)
+	c.HandleDesiredRunnerCount(ctx, 0)
+	clk.Advance(takeBackGrace - time.Second)
+	c.HandleDesiredRunnerCount(ctx, 0)
+	if c.active() != 1 {
+		t.Fatalf("active = %d before takeBackGrace, want 1", c.active())
+	}
+	clk.Advance(time.Second)
+	c.HandleDesiredRunnerCount(ctx, 0)
+	h.mu.Lock()
+	n := len(h.waiting)
+	h.mu.Unlock()
+	if c.active() != 0 || n != 0 {
+		t.Fatalf("active %d, waiting %d after takeBackGrace; want 0, 0", c.active(), n)
+	}
+	clk.Advance(5 * time.Minute)
+	c.HandleDesiredRunnerCount(ctx, 1)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.waiting) != 1 || !h.waiting[0].since.Equal(clk.Now()) {
+		t.Fatal("a job that comes later doesn't start a fresh wait")
+	}
 }
 
 // A VM granted after pulling its image again grew the image's disk past
@@ -211,7 +346,8 @@ func waitActive(t *testing.T, c *poolController, n int) {
 func TestPoolCapacity(t *testing.T) {
 	hostCfg := HostConfig{VMOverheadMB: 512}
 	// Three 4 GB VMs fit by memory, with their overhead.
-	h := newHost(HostBudget{MemoryMB: 3 * 4608, VCPUs: 32, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.DiscardHandler), newFakeClock())
+	clk := newFakeClock()
+	h := newHost(HostBudget{MemoryMB: 3 * 4608, VCPUs: 32, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.DiscardHandler), clk)
 	c, out, _ := testPool(t, h, Pool{Name: "small", OS: "linux", CPU: 2, MemoryMB: 4096}, hostCfg)
 	ctx := context.Background()
 
@@ -233,11 +369,18 @@ func TestPoolCapacity(t *testing.T) {
 	if waiting != 1 {
 		t.Fatalf("%d VMs wait on the host, want the 1 in hand", waiting)
 	}
-	// Demand falls: surplus runners go.
+	// Demand falls: surplus runners go, once it has lasted takeBackGrace.
+	c.HandleDesiredRunnerCount(ctx, 1)
+	if c.active() != 4 {
+		t.Fatalf("active = %d within takeBackGrace, want all 4 kept", c.active())
+	}
+	clk.Advance(takeBackGrace)
 	if got, _ := c.HandleDesiredRunnerCount(ctx, 1); got != 1 {
 		t.Fatalf("desired %d, want 1", got)
 	}
 	waitActive(t, c, 1)
+	c.HandleDesiredRunnerCount(ctx, 0)
+	clk.Advance(takeBackGrace)
 	c.HandleDesiredRunnerCount(ctx, 0)
 	// Stopped runners return their capacity as their VMs go.
 	for range 200 {

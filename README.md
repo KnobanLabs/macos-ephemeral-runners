@@ -89,7 +89,8 @@ nobody serves. `ephemeral-runners check`, which `install.sh` runs, prints
 the labels GitHub holds for each pool's scale set, and which change on the
 controller's next start.
 
-To run jobs of several sizes, see [Pools of several sizes](#pools-of-several-sizes).
+For what labels route and don't separate, and how to run jobs of several
+sizes, see [Pools of several sizes](#pools-of-several-sizes).
 
 **Linux is ARM64.** GitHub's `ubuntu-latest` is x86_64; these are closer to
 `ubuntu-24.04-arm`. Setup actions pick ARM64 builds automatically, but x86-only
@@ -455,8 +456,13 @@ one a hold is for). A macOS pool never counts more than the free macOS
 guests. GitHub keeps the rest in its queue, where another Mac serving the
 same label can take them. It hears the new figure with the pool's next poll,
 so a burst can still hand a Mac a few jobs more than fit; they wait their
-turn. A pool's `max_runners` is an optional cap on top: left out, or 0, only
-the budgets limit it.
+turn. While a job waits on the Mac, GitHub may take it back and assign it
+again a moment later (it does so a few minutes in when no runner has come);
+its VM keeps its place, and the time it has waited, through that. Runners a
+pool has more of than jobs go once its demand has been lower for a minute,
+at the pool's next poll after that (up to about two minutes in all). A
+pool's `max_runners` is an optional cap on top: left out, or 0, only the
+budgets limit it.
 
 **What's refused.** `ephemeral-runners check`, and the controller at start,
 print the budgets, the hold, and how many VMs of each pool fit at once on an
@@ -477,8 +483,11 @@ set `memory_budget_mb`) for what macOS and anything else on the Mac need.
 
 Clones are copy-on-write, so a VM costs the Mac only the disk its job
 writes, up to its disk's size: the pool's `disk_gb`, or its image's (the
-macOS image above is 140 GB). With `disk_budget_gb` set, each VM is charged
-that size, and no more VMs start than the budget holds. Left at 0, nothing
+macOS image above is 140 GB). Each VM also keeps a log on the Mac's own
+disk, outside its VM disk, which the controller caps at 16 MiB however much
+the VM prints. With `disk_budget_gb` set, each VM is charged the most its
+disk can grow to, that size, and no more VMs start than the budget holds;
+the log's 16 MiB isn't counted. Left at 0, nothing
 stops VMs filling the disk, so `check` and the controller at start warn when
 the most VMs the budgets allow, each at its disk's size, plus room to pull
 the images again, is more than Tart's disk has free.
@@ -565,9 +574,6 @@ When a pool has labels, the controller registers those labels alone, so the
 pool's name is not one of them. A pool with no labels has its name as its
 only label. Workflows target labels, never a pool's name. This is routing,
 not separation.
-
-Each VM also keeps a log on the Mac's own disk, outside its VM disk, which
-the controller caps at 16 MiB however much the VM prints.
 
 ## Operating
 

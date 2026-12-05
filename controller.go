@@ -47,15 +47,49 @@ type poolController struct {
 	startVM func(ctx context.Context, r *runner)
 
 	// The listener goroutine alone uses these: capacityOut is its current
-	// listener, advertised what it last told GitHub, and tooBig whether
-	// the pool's VM last failed to fit an empty host.
-	capacityOut capacitySetter
-	advertised  int
-	tooBig      bool
+	// listener, advertised what it last told GitHub, tooBig whether the
+	// pool's VM last failed to fit an empty host, and desiredLately the
+	// runner counts it wanted over the last takeBackGrace.
+	capacityOut   capacitySetter
+	advertised    int
+	tooBig        bool
+	desiredLately []desiredAt
 
 	mu      sync.Mutex
 	runners map[string]*runner
 	wg      sync.WaitGroup
+}
+
+// takeBackGrace is how long a pool keeps runners it has more of than jobs
+// before letting them go. It spans a job's take-back and re-assignment,
+// which come about a second apart, and the next poll.
+const takeBackGrace = time.Minute
+
+// desiredAt is how many runners a pool wanted, and when.
+type desiredAt struct {
+	at time.Time
+	n  int
+}
+
+// keepFor records desired and returns how many runners the pool keeps: the
+// most it wanted at any moment of the last takeBackGrace, the count in force
+// as that window began included. So each drop in demand, however others
+// overlap it, waits a full takeBackGrace before its runners go.
+func (c *poolController) keepFor(desired int) int {
+	now := c.host.clock.Now()
+	c.desiredLately = append(c.desiredLately, desiredAt{now, desired})
+	start := 0
+	for i, d := range c.desiredLately {
+		if now.Sub(d.at) >= takeBackGrace {
+			start = i // in force as the window began
+		}
+	}
+	c.desiredLately = c.desiredLately[start:]
+	keep := 0
+	for _, d := range c.desiredLately {
+		keep = max(keep, d.n)
+	}
+	return keep
 }
 
 // capacitySetter is the listener's SetMaxRunners: how many jobs GitHub may
@@ -277,14 +311,23 @@ func (c *poolController) reconcile(ctx context.Context, desired int, need Demand
 	}
 	c.mu.Unlock()
 
+	// GitHub takes back a job whose runner hasn't come yet and assigns it
+	// again about a second later. Runners kept through that keep their
+	// VMs' places in the host's queue, with the time they have waited and
+	// any hold they have, instead of starting over. A pool whose VM no
+	// longer fits an empty host has nothing to keep them for.
+	keep := c.keepFor(desired)
+	if !c.host.FitsEmpty(need) {
+		keep = desired
+	}
 	switch {
 	case desired > active:
 		c.log.Info("Scaling up", slog.Int("active", active), slog.Int("desired", desired))
 		for range desired - active {
 			c.spawn(need)
 		}
-	case desired < active:
-		surplus := active - desired
+	case keep < active:
+		surplus := active - keep
 		// Runners that haven't registered yet can go without asking GitHub.
 		// The newest go first: the oldest may be holding the host, and
 		// its time waited would go with it.
