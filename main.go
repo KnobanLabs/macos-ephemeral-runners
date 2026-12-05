@@ -213,6 +213,7 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	}
 	logBudget(log, cfg, budget, sizes)
 	checkDiskBound(log, cfg, budget, sizes, imagesUsed)
+	checkHoldBound(log, cfg)
 	host := NewHost(budget, cfg.Host.HoldAfter.Duration, log)
 	// Runners get their own context so shutdown can drain them after the
 	// listeners have stopped taking new jobs.
@@ -318,6 +319,7 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	}
 	logBudget(log, cfg, budget, sizes)
 	checkDiskBound(log, cfg, budget, sizes, imagesUsed)
+	checkHoldBound(log, cfg)
 	for _, d := range cfg.Deployments {
 		client, err := newClient(ctx, d)
 		if err != nil {

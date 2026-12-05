@@ -416,9 +416,11 @@ VMs' disks in `~/.tart` (or `TART_HOME`), on the Mac's own disk.
 small job starts beside a big one that is still waiting for room. Once a VM
 has waited `hold_after` without fitting, nothing else starts until it does:
 the jobs already running end and leave it their room, so it waits at most
-about `hold_after` plus the longest of them. One VM holds the Mac at a time,
-the oldest. The log says `Holding for <deployment>/<pool> since <time>` and,
-once it starts, `Hold released after <duration>`.
+about `hold_after` plus the longest of them, which `job_timeout` bounds
+(leave `job_timeout` set when `hold_after` is). One VM holds the Mac at a
+time, the oldest. The log says `Holding for <deployment>/<pool> since <time>`
+and, once it starts or is given up, `Hold released after <duration>`, with
+`started` saying which.
 
 **macOS guests.** A macOS VM also needs one of the `max_macos_vms`. While
 none is free it holds no one, however long it has waited: Linux VMs keep

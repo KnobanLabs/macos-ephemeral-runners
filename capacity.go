@@ -94,6 +94,21 @@ func checkDiskBound(log *slog.Logger, cfg *Config, b HostBudget, imageBytes map[
 	}
 }
 
+// checkHoldBound warns about each deployment with no job_timeout while the
+// host holds: a held VM waits for running jobs to end, and job_timeout is
+// what bounds them.
+func checkHoldBound(log *slog.Logger, cfg *Config) {
+	if cfg.Host.HoldAfter.Duration <= 0 {
+		return
+	}
+	for _, d := range cfg.Deployments {
+		if d.JobTimeout.Duration <= 0 {
+			log.Warn("A deployment has no job_timeout, so a hold can last as long as one of its jobs runs",
+				slog.String("deployment", d.Name))
+		}
+	}
+}
+
 // fsFree is the space, in bytes, an unprivileged user can still write on the
 // filesystem holding path.
 func fsFree(path string) (int64, error) {

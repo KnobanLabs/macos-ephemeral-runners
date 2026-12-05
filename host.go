@@ -320,7 +320,9 @@ func (h *Host) setHoldLocked(hold *hostRequest, now time.Time) {
 	}
 	if h.hold != nil {
 		d := now.Sub(h.holdStart)
-		h.log.Info(fmt.Sprintf("Hold released after %s", d.Round(time.Second)), slog.String("pool", h.hold.pool))
+		// started is false when the held VM was given up instead.
+		h.log.Info(fmt.Sprintf("Hold released after %s", d.Round(time.Second)), slog.String("pool", h.hold.pool),
+			slog.Bool("started", h.hold.lease != nil))
 	}
 	h.hold = hold
 	if hold != nil {

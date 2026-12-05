@@ -132,6 +132,24 @@ func TestPoolMustFitBesideOthersIdle(t *testing.T) {
 	}
 }
 
+func TestCheckHoldBound(t *testing.T) {
+	cfg := &Config{
+		Host:        HostConfig{HoldAfter: Duration{10 * time.Minute}},
+		Deployments: []*Deployment{{Name: "acme", JobTimeout: Duration{6 * time.Hour}}, {Name: "globex"}},
+	}
+	var out bytes.Buffer
+	checkHoldBound(slog.New(slog.NewTextHandler(&out, nil)), cfg)
+	if !strings.Contains(out.String(), "has no job_timeout") || !strings.Contains(out.String(), "deployment=globex") || strings.Contains(out.String(), "acme") {
+		t.Fatalf("want one warning, for globex:\n%s", out.String())
+	}
+	out.Reset()
+	cfg.Host.HoldAfter = Duration{}
+	checkHoldBound(slog.New(slog.NewTextHandler(&out, nil)), cfg)
+	if out.Len() != 0 {
+		t.Fatalf(`warned with hold_after "0s":\n%s`, out.String())
+	}
+}
+
 func TestDiskAtWorst(t *testing.T) {
 	cfg := &Config{
 		Host: HostConfig{VMOverheadMB: 512},

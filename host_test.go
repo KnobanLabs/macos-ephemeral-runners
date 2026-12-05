@@ -195,7 +195,7 @@ func TestHostHold(t *testing.T) {
 	if !granted(held) {
 		t.Fatal("the hold didn't release the VMs behind it")
 	}
-	if !strings.Contains(logs.String(), "Hold released after 5m0s") {
+	if !strings.Contains(logs.String(), `msg="Hold released after 5m0s" pool=large started=true`) {
 		t.Fatalf("no release logged:\n%s", logs.String())
 	}
 }
@@ -253,7 +253,7 @@ func TestHostCanceledWaiterReleasesHold(t *testing.T) {
 	if !granted(waiting) {
 		t.Fatal("a canceled holder didn't release the hold")
 	}
-	if !strings.Contains(logs.String(), "Hold released after 0s") {
+	if !strings.Contains(logs.String(), `msg="Hold released after 0s" pool=large started=false`) {
 		t.Fatalf("no release logged:\n%s", logs.String())
 	}
 	h.mu.Lock()
