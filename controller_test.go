@@ -49,15 +49,16 @@ func TestPoolScaleDownKeepsOldestWaiting(t *testing.T) {
 // A VM granted after pulling its image again grew the image's disk past
 // what it was charged gives its room back instead of starting.
 func TestServeRefusesAGrownImage(t *testing.T) {
-	tart := fakeTart(t, `{"Disk":80,"Size":"20.000"}`)
+	const image = "ghcr.io/example/ubuntu:24.04"
+	tart := fakeTart(t, listed(image, `"Disk":80,"Size":20`))
 	hostCfg := HostConfig{VMOverheadMB: 512, DiskBudgetGB: 300}
 	h := newHost(HostBudget{MemoryMB: 100000, VCPUs: 100, DiskBytes: 300e9, MacOSVMs: 2}, 0, slog.New(slog.DiscardHandler), newFakeClock())
-	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", Image: "ghcr.io/example/ubuntu:24.04", CPU: 2, MemoryMB: 4096}, hostCfg)
+	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", Image: image, CPU: 2, MemoryMB: 4096}, hostCfg)
 	c.tart = tart
 	ctx := context.Background()
 	r := &runner{name: "r", request: h.Request(c.key, c.demand(ctx))}
-	getJSON := filepath.Join(filepath.Dir(tart.Bin), "get.json")
-	if err := os.WriteFile(getJSON, []byte(`{"Disk":100,"Size":"20.000"}`), 0o644); err != nil {
+	list := filepath.Join(filepath.Dir(tart.Bin), "list.json")
+	if err := os.WriteFile(list, []byte(listed(image, `"Disk":100,"Size":20`)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.serve(ctx, c.log, r); err == nil || !strings.Contains(err.Error(), "grew") {
@@ -75,12 +76,12 @@ func TestServeRefusesAGrownImage(t *testing.T) {
 func TestDemandKeepsTheLastSize(t *testing.T) {
 	h := newHost(HostBudget{MemoryMB: 100000, VCPUs: 100, DiskBytes: 300e9, MacOSVMs: 2}, 0, slog.New(slog.DiscardHandler), newFakeClock())
 	c, _, logs := testPool(t, h, Pool{Name: "mac", OS: "macos", Image: "ghcr.io/example/macos:latest", CPU: 3, MemoryMB: 7168}, HostConfig{DiskBudgetGB: 300})
-	c.tart = fakeTart(t, `{"Disk":140,"Size":"50.000"}`)
-	if got := c.demand(context.Background()); got.DiskBytes != 140e9 || got.MacOS != 1 {
+	c.tart = fakeTart(t, listed(c.pool.Image, `"Disk":140,"Size":50`))
+	if got := c.demand(context.Background()); got.DiskBytes != 141e9 || got.MacOS != 1 {
 		t.Fatalf("demand = %+v", got)
 	}
-	c.tart = fakeTart(t, `{"Disk":null}`)
-	if got := c.demand(context.Background()); got.DiskBytes != 140e9 {
+	c.tart = fakeTart(t, listed(c.pool.Image, `"Disk":null`))
+	if got := c.demand(context.Background()); got.DiskBytes != 141e9 {
 		t.Fatalf("demand after a failed read = %+v, want the last size", got)
 	}
 	if !strings.Contains(logs.String(), "charging the size read before") {
@@ -216,7 +217,7 @@ func TestPoolThatCantFitTakesNoJobs(t *testing.T) {
 	hostCfg := HostConfig{VMOverheadMB: 512, DiskBudgetGB: 100}
 	h := newHost(HostBudget{MemoryMB: 100000, VCPUs: 100, DiskBytes: 100e9, MacOSVMs: 2}, time.Minute, slog.New(slog.DiscardHandler), newFakeClock())
 	c, out, logs := testPool(t, h, Pool{Name: "grown", OS: "linux", Image: "ghcr.io/example/ubuntu:24.04", CPU: 2, MemoryMB: 4096}, hostCfg)
-	c.tart = fakeTart(t, `{"Disk":120,"Size":"20.000"}`)
+	c.tart = fakeTart(t, listed(c.pool.Image, `"Disk":120,"Size":20`))
 	if got, _ := c.HandleDesiredRunnerCount(context.Background(), 3); got != 0 || out.last != 0 || c.active() != 0 {
 		t.Fatalf("desired %d, capacity %d, active %d; want none", got, out.last, c.active())
 	}
@@ -225,7 +226,7 @@ func TestPoolThatCantFitTakesNoJobs(t *testing.T) {
 	}
 	// Another pool on the same host is unaffected.
 	other, otherOut, _ := testPool(t, h, Pool{Name: "small", OS: "linux", Image: "ghcr.io/example/ubuntu:24.04", CPU: 2, MemoryMB: 4096, DiskGB: 20}, hostCfg)
-	other.tart = fakeTart(t, `{"Disk":20,"Size":"10.000"}`)
+	other.tart = fakeTart(t, listed(other.pool.Image, `"Disk":20,"Size":10`))
 	if got, _ := other.HandleDesiredRunnerCount(context.Background(), 1); got != 1 || otherOut.last < 1 {
 		t.Fatalf("other pool: desired %d, capacity %d", got, otherOut.last)
 	}

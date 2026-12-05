@@ -503,6 +503,46 @@ func TestHostMacOSHoldsOnceASlotIsFree(t *testing.T) {
 	}
 }
 
+// A hold keeps its request and the room it gathers. An older macOS request
+// that waited for a macOS guest gets none of that room when a guest
+// finishes, so the held Linux VM waits no longer than hold_after plus the
+// jobs running when it asked, as the README says.
+func TestHostHoldKeepsItsRoomFromOlderMacOS(t *testing.T) {
+	const jobs = 30 * time.Minute
+	h, clk, logs := testHost(t, HostBudget{MemoryMB: 24000, VCPUs: 64, MacOSVMs: 2}, 10*time.Minute)
+	m1 := h.Request("mac", mac)
+	m2 := h.Request("mac", mac)
+	older := h.Request("mac", mac)
+	clk.Advance(time.Minute)
+	linux := h.Request("linux", Demand{MemoryMB: 16896, CPU: 4})
+	requested := clk.Now()
+	clk.Advance(10 * time.Minute)
+	if !strings.Contains(logs.String(), "Holding for linux") {
+		t.Fatalf("no hold:\n%s", logs.String())
+	}
+	// One macOS guest finishes: a guest and 7.5 GB free up, enough for the
+	// older macOS request but not for the held VM.
+	clk.Advance(jobs - 11*time.Minute - time.Second)
+	h.Release(lease(t, m1))
+	if granted(older) {
+		t.Fatal("an older macOS request took the room the hold was gathering")
+	}
+	if s := logs.String(); strings.Count(s, "Holding for") != 1 || strings.Contains(s, "Hold released") {
+		t.Fatalf("the hold moved before the held VM started:\n%s", s)
+	}
+	clk.Advance(time.Second)
+	h.Release(lease(t, m2))
+	if !granted(linux) {
+		t.Fatal("the held VM didn't start once the running jobs ended")
+	}
+	if waited, limit := clk.Now().Sub(requested), 10*time.Minute+jobs; waited > limit {
+		t.Fatalf("the held VM waited %s, past hold_after plus the running jobs (%s)", waited, limit)
+	}
+	if !strings.Contains(logs.String(), `msg="Hold released after 19m0s" pool=linux started=true`) {
+		t.Fatalf("no release logged:\n%s", logs.String())
+	}
+}
+
 // An overdue request that holds no one arms no timer for itself, so
 // admission doesn't spin; the next request's hold_after is still timed.
 func TestHostNoTimerForOverdueSlotWait(t *testing.T) {

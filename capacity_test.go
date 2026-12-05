@@ -202,38 +202,49 @@ func TestCheckDiskBound(t *testing.T) {
 	}
 }
 
-// fakeTart is a tart that answers `tart get` with out, whatever the VM.
-func fakeTart(t *testing.T, out string) *Tart {
+// fakeTart is a tart that answers `tart list` with list, and a warning on
+// stderr.
+func fakeTart(t *testing.T, list string) *Tart {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "get.json"), []byte(out), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "list.json"), []byte(list), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "tart")
-	script := "#!/bin/sh\n[ \"$1\" = get ] || exit 1\ncat " + filepath.Join(dir, "get.json") + "\n"
+	script := "#!/bin/sh\n[ \"$1\" = list ] || exit 1\necho 'warning: a newer Tart is out' >&2\ncat " + filepath.Join(dir, "list.json") + "\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return &Tart{Bin: bin}
 }
 
+// listed is `tart list`'s JSON with one pulled image, name, beside a local
+// VM, with fields such as `"Disk":140,"Size":51`.
+func listed(name, fields string) string {
+	return `[{"Source":"local","Name":"eph-acme-x-1a2b3c4d","Disk":50,"Size":3,"Running":true,"State":"running"},` +
+		`{"Source":"OCI","Name":"` + name + `",` + fields + `,"Running":false,"State":"stopped"}]`
+}
+
 func TestImageSize(t *testing.T) {
-	for out, want := range map[string][2]int64{
-		`{"OS":"darwin","CPU":4,"Memory":8192,"Disk":140,"DiskFormat":"raw","Size":"51.400","Running":false}`: {140e9, 51.4e9},
-		`{"Disk":80,"Size":21.5}`:      {80e9, 21.5e9},
-		`{"Disk":80}`:                  {80e9, 80e9},
-		`{"Disk":null,"Size":"1.000"}`: {},
-		`not json`:                     {},
+	const image = "ghcr.io/example/macos:latest"
+	for list, want := range map[string][2]int64{
+		// Tart rounds down, so each size is charged up to the next GB.
+		listed(image, `"Disk":140,"Size":51`):         {141e9, 52e9},
+		listed(image, `"Disk":80,"Size":"21.500"`):    {81e9, 22e9},
+		listed(image, `"Disk":80`):                    {81e9, 81e9},
+		listed(image, `"Disk":null,"Size":1`):         {},
+		listed("ghcr.io/example/other:1", `"Disk":1`): {},
+		`not json`: {},
 	} {
-		disk, used, err := fakeTart(t, out).ImageSize(context.Background(), "ghcr.io/example/macos:latest")
+		disk, used, err := fakeTart(t, list).ImageSize(context.Background(), image)
 		if want == ([2]int64{}) {
 			if err == nil {
-				t.Errorf("%s: no error", out)
+				t.Errorf("%s: no error", list)
 			}
 			continue
 		}
 		if err != nil || disk != want[0] || used != want[1] {
-			t.Errorf("%s: %d, %d, %v; want %d, %d", out, disk, used, err, want[0], want[1])
+			t.Errorf("%s: %d, %d, %v; want %d, %d", list, disk, used, err, want[0], want[1])
 		}
 	}
 }

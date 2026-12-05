@@ -82,6 +82,14 @@ func checkDiskBound(log *slog.Logger, cfg *Config, b HostBudget, imageBytes map[
 	if cfg.Host.DiskBudgetGB > 0 {
 		return
 	}
+	for _, d := range cfg.Deployments {
+		for _, p := range d.Pools {
+			if diskCharge(p, imageBytes[p.Image]) == 0 {
+				log.Warn("Can't tell how big the pool's VMs' disks can grow, so the disk check below leaves them out; set its disk_gb",
+					slog.String("pool", d.Name+"/"+p.Name), slog.String("image", p.Image))
+			}
+		}
+	}
 	free, err := fsFree(tartHome())
 	if err != nil {
 		log.Warn("Can't tell how much disk Tart's directory has free", slog.Any("error", err))

@@ -418,7 +418,8 @@ has waited `hold_after` without fitting, nothing else starts until it does:
 the jobs already running end and leave it their room, so it waits at most
 about `hold_after` plus the longest of them, which `job_timeout` bounds
 (leave `job_timeout` set when `hold_after` is). One VM holds the Mac at a
-time, the oldest. The log says `Holding for <deployment>/<pool> since <time>`
+time, the oldest when the hold starts, and it keeps the hold until it
+starts or is given up. The log says `Holding for <deployment>/<pool> since <time>`
 and, once it starts or is given up, `Hold released after <duration>`, with
 `started` saying which.
 
@@ -426,8 +427,10 @@ and, once it starts or is given up, `Hold released after <duration>`, with
 none is free it holds no one, however long it has waited: Linux VMs keep
 starting, and other macOS VMs can't start without one either. Once one is
 free, it starts like any other VM, and holds the Mac if it still lacks room
-after `hold_after`. So it waits for a macOS guest to finish, then at most
-about the longest running job.
+after `hold_after`. So its wait is its wait for a macOS guest to finish, plus
+at most about the longest running job. A VM already holding the Mac keeps
+the hold until it starts, and nothing else starts meanwhile, a macOS VM
+that has waited longer included.
 
 **What each pool asks GitHub for.** Each pool tells GitHub how many of its
 jobs it can take: the VMs it has, plus as many more as would start now, or,

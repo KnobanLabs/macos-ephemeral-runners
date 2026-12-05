@@ -22,7 +22,8 @@ const maxSlots = 250
 // that fit, so a small VM starts while a bigger one waits for room. A request
 // that has waited hold_after without fitting holds the host: nothing else
 // starts until it does, so a big VM isn't starved by a stream of small ones.
-// One request holds at a time, the oldest. A macOS request that waits for a
+// One request holds at a time, the oldest overdue one when the hold
+// starts, until it starts or is given up. A macOS request that waits for a
 // macOS slot holds no one: other macOS requests can't start without a slot
 // either, and Linux guests don't use one. Once a slot is free, it holds as
 // any other request does.
@@ -282,8 +283,17 @@ func (h *Host) admitLocked() {
 }
 
 // nextLocked returns the request to grant next, if any, or else the one
-// holding the host, if any.
+// holding the host, if any. A hold stays with its request until it starts
+// or is given up, and nothing else starts meanwhile, older requests
+// included: an older request waiting for a macOS guest holds no one, so it
+// mustn't take the room a hold is gathering.
 func (h *Host) nextLocked(now time.Time) (grant, hold *hostRequest) {
+	if h.hold != nil && slices.Contains(h.waiting, h.hold) {
+		if h.free.count(h.hold.need, h.countsDisk()) >= 1 {
+			return h.hold, nil
+		}
+		return nil, h.hold
+	}
 	for _, r := range h.waiting {
 		fits := h.free.count(r.need, h.countsDisk()) >= 1
 		if h.overdue(r, now) {
