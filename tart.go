@@ -126,7 +126,7 @@ type tartVM struct {
 	Source string `json:"Source"`
 	State  string `json:"State"`
 	// Disk is the VM's disk size and Size the space it takes on this Mac,
-	// both in GB of 10^9 bytes rounded down, or null when Tart can't tell.
+	// both in whole GB of 10^9 bytes, or null when Tart can't tell.
 	Disk json.RawMessage `json:"Disk"`
 	Size json.RawMessage `json:"Size"`
 }
@@ -145,9 +145,10 @@ func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
 
 // ImageSize reads a local VM's or pulled image's disk size and the space it
 // takes on this Mac, in bytes, from `tart list`, which covers both (`tart
-// get` opens local VMs only). Tart rounds both down to whole GB of 10^9
-// bytes, so each is taken as the next GB up, never less than it is. The
-// space taken is the disk size when Tart doesn't report it.
+// get` opens local VMs only). Tart sizes disks in whole GB of 10^9 bytes,
+// so the disk size it reports is exact. The space taken, which it rounds
+// down, is taken as the next GB up, and as the disk size when Tart doesn't
+// report it.
 func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, err error) {
 	out, err := t.output(ctx, "list", "--format", "json")
 	if err != nil {
@@ -161,21 +162,22 @@ func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, er
 		if vm.Name != name {
 			continue
 		}
-		disk, ok := gbUp(vm.Disk)
+		gb, ok := tartGB(vm.Disk)
 		if !ok {
 			return 0, 0, fmt.Errorf("tart list reports no disk size for %s", name)
 		}
-		if used, ok := gbUp(vm.Size); ok {
-			return disk, used, nil
+		disk = int64(math.Floor(gb)) * 1_000_000_000
+		if gb, ok := tartGB(vm.Size); ok {
+			return disk, (int64(math.Floor(gb)) + 1) * 1_000_000_000, nil
 		}
 		return disk, disk, nil
 	}
 	return 0, 0, fmt.Errorf("tart list has no %s", name)
 }
 
-// gbUp reads a size Tart reports in GB rounded down, a number or a string
-// such as "17.234", as bytes up to the next whole GB.
-func gbUp(raw json.RawMessage) (int64, bool) {
+// tartGB reads a size Tart reports in GB, a number or a string such as
+// "17.234".
+func tartGB(raw json.RawMessage) (float64, bool) {
 	var s string
 	if json.Unmarshal(raw, &s) != nil {
 		s = string(raw)
@@ -184,7 +186,7 @@ func gbUp(raw json.RawMessage) (int64, bool) {
 	if err != nil || gb <= 0 {
 		return 0, false
 	}
-	return (int64(math.Floor(gb)) + 1) * 1_000_000_000, true
+	return gb, true
 }
 
 func tartHome() string {

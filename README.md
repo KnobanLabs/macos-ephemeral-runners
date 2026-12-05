@@ -430,7 +430,8 @@ free, it starts like any other VM, and holds the Mac if it still lacks room
 after `hold_after`. So its wait is its wait for a macOS guest to finish, plus
 at most about the longest running job. A VM already holding the Mac keeps
 the hold until it starts, and nothing else starts meanwhile, a macOS VM
-that has waited longer included.
+that has waited longer included; that VM's wait then adds the rest of the
+hold.
 
 **What each pool asks GitHub for.** Each pool tells GitHub how many of its
 jobs it can take: the VMs it has, plus as many more as would start now, or,

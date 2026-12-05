@@ -228,10 +228,11 @@ func listed(name, fields string) string {
 func TestImageSize(t *testing.T) {
 	const image = "ghcr.io/example/macos:latest"
 	for list, want := range map[string][2]int64{
-		// Tart rounds down, so each size is charged up to the next GB.
-		listed(image, `"Disk":140,"Size":51`):         {141e9, 52e9},
-		listed(image, `"Disk":80,"Size":"21.500"`):    {81e9, 22e9},
-		listed(image, `"Disk":80`):                    {81e9, 81e9},
+		// Disks come in whole GB, so the disk size is exact; the space
+		// taken, rounded down, is taken up to the next GB.
+		listed(image, `"Disk":140,"Size":51`):         {140e9, 52e9},
+		listed(image, `"Disk":80,"Size":"21.500"`):    {80e9, 22e9},
+		listed(image, `"Disk":80`):                    {80e9, 80e9},
 		listed(image, `"Disk":null,"Size":1`):         {},
 		listed("ghcr.io/example/other:1", `"Disk":1`): {},
 		`not json`: {},

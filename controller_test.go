@@ -77,15 +77,40 @@ func TestDemandKeepsTheLastSize(t *testing.T) {
 	h := newHost(HostBudget{MemoryMB: 100000, VCPUs: 100, DiskBytes: 300e9, MacOSVMs: 2}, 0, slog.New(slog.DiscardHandler), newFakeClock())
 	c, _, logs := testPool(t, h, Pool{Name: "mac", OS: "macos", Image: "ghcr.io/example/macos:latest", CPU: 3, MemoryMB: 7168}, HostConfig{DiskBudgetGB: 300})
 	c.tart = fakeTart(t, listed(c.pool.Image, `"Disk":140,"Size":50`))
-	if got := c.demand(context.Background()); got.DiskBytes != 141e9 || got.MacOS != 1 {
+	if got := c.demand(context.Background()); got.DiskBytes != 140e9 || got.MacOS != 1 {
 		t.Fatalf("demand = %+v", got)
 	}
 	c.tart = fakeTart(t, listed(c.pool.Image, `"Disk":null`))
-	if got := c.demand(context.Background()); got.DiskBytes != 141e9 {
+	if got := c.demand(context.Background()); got.DiskBytes != 140e9 {
 		t.Fatalf("demand after a failed read = %+v, want the last size", got)
 	}
 	if !strings.Contains(logs.String(), "charging the size read before") {
 		t.Fatalf("not logged:\n%s", logs.String())
+	}
+}
+
+// Tart's disk sizes are exact, so a disk budget of two 140 GB images holds
+// exactly two of their VMs, at startup and at grant.
+func TestExactDiskBudgetHoldsTwoImages(t *testing.T) {
+	pool := Pool{Name: "mac", OS: "macos", Image: "ghcr.io/example/macos:latest", CPU: 3, MemoryMB: 7168}
+	hostCfg := HostConfig{VMOverheadMB: 512, DiskBudgetGB: 280, MemoryBudgetMB: 65536, VCPUBudget: 32, MaxMacOSVMs: 2}
+	tart := fakeTart(t, listed(pool.Image, `"Disk":140,"Size":51`))
+	size, _, err := tart.ImageSize(context.Background(), pool.Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Host: hostCfg, Deployments: []*Deployment{{Name: "acme", Pools: []Pool{{
+		Name: pool.Name, OS: pool.OS, Image: pool.Image, CPU: pool.CPU, MemoryMB: pool.MemoryMB, MinIdle: 2,
+	}}}}}
+	b, err := cfg.ResolveBudget(map[string]int64{pool.Image: size})
+	if err != nil {
+		t.Fatalf("two idle 140 GB VMs refused by a 280 GB budget: %v", err)
+	}
+	h := newHost(b, 0, slog.New(slog.DiscardHandler), newFakeClock())
+	c, out, _ := testPool(t, h, pool, hostCfg)
+	c.tart = tart
+	if got, _ := c.HandleDesiredRunnerCount(context.Background(), 2); got != 2 || out.last != 3 {
+		t.Fatalf("desired %d, capacity %d; want both VMs started, plus one in hand", got, out.last)
 	}
 }
 
