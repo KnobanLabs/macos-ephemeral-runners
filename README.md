@@ -77,8 +77,17 @@ flowchart TB
 ```yaml
 jobs:
   build:
-    runs-on: tart-ubuntu-arm64   # a pool name from your deployment's config
+    runs-on: tart-ubuntu-arm64   # a pool's label, or its name when it has no labels
 ```
+
+A pool with `labels` registers those labels alone: its name is then not
+one of them, so a workflow that targets a pool by its name while the pool also
+has labels must add the name to `labels`. Do that, or move such workflows
+to a label, before updating a Mac from a version that also registered the
+name: jobs queued under a name that stops being a label wait for a runner
+nobody serves. `ephemeral-runners check`, which `install.sh` runs, prints
+the labels GitHub holds for each pool's scale set, and which change on the
+controller's next start.
 
 To run jobs of several sizes, see [Pools of several sizes](#pools-of-several-sizes).
 
@@ -233,14 +242,17 @@ afterwards, so workflows don't change when the Mac or the maintainer does.
    Pass several configs to install several deployments at once.
 
 6. **Verify.** Copy `examples/smoke_test.yaml` into `.github/workflows/` of a
-   **private** repo that can use the runners, and run it with your pool names:
+   **private** repo that can use the runners, and run it with what your
+   pools answer to in `runs-on`: each pool's name, or one of its labels if it
+   has any (`check` prints them):
 
    ```bash
    gh workflow run smoke_test.yaml -R <org>/<private-repo> -f pools='["<pool-1>", "<pool-2>"]'
    ```
 
-   It runs 3 jobs per pool and fails if any job sees another's files.
-   Afterwards `tart list` shows no `eph-*` VMs, and the org's Settings →
+   It runs 3 jobs per pool and fails if any job sees another's files. A
+   label that several Macs share sends the jobs to any of them, so the test
+   then covers that size, not one Mac. Afterwards `tart list` shows no `eph-*` VMs, and the org's Settings →
    Actions → Runners page lists no leftover runners.
 
 ### Creating the GitHub App
@@ -336,8 +348,8 @@ Install each deployment; the one controller serves them all:
 4. If repurposing the old Mac: `rm -rf ~/.tart ~/.config/ephemeral-runners ~/.local/bin/ephemeral-runners`.
 
 **To a new org:** [create the GitHub App](#creating-the-github-app) there, add
-a deployment config for it, and install it alongside the old one. Pool names are just labels; keep the old ones if workflows already use
-them. When the old org no longer needs the runners,
+a deployment config for it, and install it alongside the old one. Keep the old pools' labels (or names, for pools without labels) if
+workflows already use them. When the old org no longer needs the runners,
 `./scripts/remove-deployment.sh <old>` and delete its GitHub App.
 
 **To a new maintainer:** nothing belongs to the previous person. The new
@@ -489,12 +501,16 @@ the macOS ones leave.
 
 One label per size, shared by every Mac that serves it, lets a workflow name
 a size without naming a Mac. A pool's `name` is its scale set's, which two
-controllers can't share, so with several Macs it includes the Mac:
+controllers can't share. End each pool's name in a short random suffix per
+Mac, as in `acme-ubuntu-arm64-small-7c1e`, not in the Mac's name. Names
+must be unique in a runner group, and a random suffix keeps the Mac's name
+out of runner names and job logs. Give pools on different Macs the same
+labels, and target the labels.
 
 ```toml
-# deployments/acme.toml on mac1; mac2's names end in -mac2.
+# deployments/acme.toml on one Mac; another Mac's names end in, say, -3f9a.
 [[pool]]
-name = "acme-ubuntu-arm64-small-mac1"
+name = "acme-ubuntu-arm64-small-7c1e"
 labels = ["acme-ubuntu-arm64-small"]
 os = "linux"
 image = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
@@ -503,7 +519,7 @@ memory_mb = 4096
 disk_gb = 80
 
 [[pool]]
-name = "acme-ubuntu-arm64-large-mac1"
+name = "acme-ubuntu-arm64-large-7c1e"
 labels = ["acme-ubuntu-arm64-large"]
 os = "linux"
 image = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
@@ -513,7 +529,7 @@ disk_gb = 120
 free_disk_gb = 90
 
 [[pool]]
-name = "acme-macos-arm64-mac1"
+name = "acme-macos-arm64-7c1e"
 labels = ["acme-macos-arm64"]
 os = "macos"
 image = "ghcr.io/cirruslabs/macos-tahoe-xcode:latest"
@@ -536,11 +552,16 @@ a job for a size that's full on one Mac can still go to another.
 
 **A label isn't a security boundary.** It picks a size, not who may use it.
 Every repository the runner group admits can name any of its labels in
-`runs-on`, and anyone who can register a runner in the group (with the
-GitHub App's key, say) can give it any label. Jobs that must be kept apart
-need a runner group of their own, and with it a deployment of their own.
-And as everywhere here: [never let public repositories use these
+`runs-on`, and any runner registered in the group can claim any label
+(anyone with the GitHub App's key can register one), so jobs that need
+separation use a separate runner group, and with it a deployment of their
+own. And as everywhere here: [never let public repositories use these
 runners](#security-model).
+
+When a pool has labels, the controller registers those labels alone, so the
+pool's name is not one of them. A pool with no labels has its name as its
+only label. Workflows target labels, never a pool's name. This is routing,
+not separation.
 
 ## Operating
 

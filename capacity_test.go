@@ -55,6 +55,30 @@ memory_mb = 4096
 	}
 }
 
+// With labels, they are all a workflow can reach a pool by, so a blank,
+// padded or repeated one is refused.
+func TestPoolLabelsMustBeUsable(t *testing.T) {
+	pool := func(labels string) string {
+		return deploymentTOML("https://github.com/acme") + "\n[[pool]]\nname = \"x-7c1e\"\nos = \"linux\"\nimage = \"ghcr.io/example/ubuntu:24.04\"\ncpu = 2\nmemory_mb = 4096\nlabels = " + labels + "\n"
+	}
+	for labels, wantErr := range map[string]string{
+		`["x"]`:           "",
+		`["x", "y"]`:      "",
+		`[]`:              "",
+		`[""]`:            "must be non-empty",
+		`["  "]`:          "must be non-empty",
+		`[" x"]`:          "no leading or trailing spaces",
+		`["x", "x"]`:      "duplicate label",
+		`["x", "X"]`:      "duplicate label",
+		`["x", "y", "x"]`: "duplicate label",
+	} {
+		_, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": pool(labels)}))
+		if (wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), wantErr)) {
+			t.Errorf("labels = %s: got %v, want %q", labels, err, wantErr)
+		}
+	}
+}
+
 // The startup check refuses a pool whose one VM can't fit an empty host on
 // any budget the host counts.
 func TestResolveBudgetEveryDimension(t *testing.T) {

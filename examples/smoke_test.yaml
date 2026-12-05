@@ -8,7 +8,9 @@
 # Copy this into .github/workflows/ of a PRIVATE repo that can use your
 # runners, never into a public one.
 # Pools come from the input, or else from the EPHEMERAL_RUNNER_POOLS
-# repository (or org) variable, e.g. ["tart-macos-arm64", "tart-ubuntu-arm64"].
+# repository (or org) variable, e.g. ["tart-macos-arm64", "tart-ubuntu-arm64"]:
+# what each pool answers to in runs-on, which is its name, or one of its
+# labels when it has any.
 name: smoke-test
 
 permissions: {}
@@ -17,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       pools:
-        description: 'JSON list of pool names (default: vars.EPHEMERAL_RUNNER_POOLS)'
+        description: 'JSON list of pool names, or labels for pools that have them (default: vars.EPHEMERAL_RUNNER_POOLS)'
         required: false
 
 jobs:

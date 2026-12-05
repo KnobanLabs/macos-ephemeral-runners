@@ -31,8 +31,10 @@ private_key_path = "~/.config/ephemeral-runners/keys/YOUR-DEPLOYMENT-NAME.pem"
 # This line must then go above the [github_app] table:
 #   token_command = "security find-generic-password -s ephemeral-runners-<name> -w"
 
-# Each pool is a runner scale set; its name is what workflows put in runs-on.
-# Name pools by OS and CPU architecture (and an org prefix if you like):
+# Each pool is a runner scale set. Workflows put its name in runs-on, or,
+# when it has `labels = [...]`, one of those labels: the name is then not a
+# label at all. Name pools by OS and CPU architecture (and an org prefix if
+# you like):
 # these Linux VMs are ARM64, so an x86 Linux host elsewhere can register
 # <org>-ubuntu-x64 alongside without a clash. Two controllers can't serve
 # the same pool name in the same org. Don't use GitHub-hosted labels such as

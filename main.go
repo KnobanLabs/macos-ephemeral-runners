@@ -233,7 +233,8 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 				return fmt.Errorf("deployment %q: %w", d.Name, err)
 			}
 			log.Info("Scale set ready", slog.String("deployment", d.Name), slog.String("name", ss.Name),
-				slog.Int("id", ss.ID), slog.Int("maxRunners", pool.MaxRunners), slog.String("image", pool.Image))
+				slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels)), slog.Int("maxRunners", pool.MaxRunners),
+				slog.String("image", pool.Image))
 			c := &poolController{
 				deployment:  d.Name,
 				pool:        pool,
@@ -334,11 +335,20 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			if err != nil {
 				return fmt.Errorf("deployment %q: GitHub API check failed: %w", d.Name, err)
 			}
-			state := "will be created on first run"
-			if ss != nil {
-				state = fmt.Sprintf("exists (id %d)", ss.ID)
+			// The labels GitHub holds are what runs-on can name; the
+			// controller makes them the config's when it starts.
+			want := labelNames(scaleSetLabels(p))
+			attrs := []any{slog.String("deployment", d.Name), slog.String("name", p.Name)}
+			switch {
+			case ss == nil:
+				attrs = append(attrs, slog.String("state", "will be created on first run"), slog.Any("configLabels", want))
+			case !sameLabels(ss.Labels, scaleSetLabels(p)):
+				attrs = append(attrs, slog.String("state", "exists; its labels change on the next start"), slog.Int("id", ss.ID),
+					slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want))
+			default:
+				attrs = append(attrs, slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels)))
 			}
-			log.Info("Scale set", slog.String("deployment", d.Name), slog.String("name", p.Name), slog.String("state", state))
+			log.Info("Scale set", attrs...)
 		}
 	}
 	log.Info("Config OK")

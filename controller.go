@@ -67,12 +67,7 @@ var _ listener.Scaler = (*poolController)(nil)
 // ensureScaleSet finds the pool's scale set or creates it, and keeps its
 // labels in sync with the config.
 func ensureScaleSet(ctx context.Context, client *scaleset.Client, groupID int, pool Pool) (*scaleset.RunnerScaleSet, error) {
-	labels := []scaleset.Label{{Name: pool.Name}}
-	for _, l := range pool.Labels {
-		if l != pool.Name {
-			labels = append(labels, scaleset.Label{Name: l})
-		}
-	}
+	labels := scaleSetLabels(pool)
 	want := &scaleset.RunnerScaleSet{
 		Name:          pool.Name,
 		RunnerGroupID: groupID,
@@ -93,16 +88,32 @@ func ensureScaleSet(ctx context.Context, client *scaleset.Client, groupID int, p
 	return existing, nil
 }
 
-func sameLabels(a, b []scaleset.Label) bool {
-	names := func(ls []scaleset.Label) []string {
-		out := make([]string, len(ls))
-		for i, l := range ls {
-			out[i] = l.Name
-		}
-		slices.Sort(out)
-		return out
+// scaleSetLabels are the labels the pool's scale set registers, which
+// workflows name in runs-on: its labels when it has any, and otherwise its
+// name alone.
+func scaleSetLabels(pool Pool) []scaleset.Label {
+	if len(pool.Labels) == 0 {
+		return []scaleset.Label{{Name: pool.Name}}
 	}
-	return slices.Equal(names(a), names(b))
+	labels := make([]scaleset.Label, len(pool.Labels))
+	for i, l := range pool.Labels {
+		labels[i] = scaleset.Label{Name: l}
+	}
+	return labels
+}
+
+// labelNames lists a scale set's labels by name, sorted.
+func labelNames(ls []scaleset.Label) []string {
+	out := make([]string, len(ls))
+	for i, l := range ls {
+		out[i] = l.Name
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sameLabels(a, b []scaleset.Label) bool {
+	return slices.Equal(labelNames(a), labelNames(b))
 }
 
 // listen polls the scale set's message queue until ctx is done, opening a
