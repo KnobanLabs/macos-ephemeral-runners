@@ -152,6 +152,7 @@ on one and fail on the other. Set `cpu`, `memory_mb`, `free_disk_gb` and
 | LaunchAgent | `~/Library/LaunchAgents/local.ephemeral-runners.plist` | rendered by `install.sh` |
 | Golden images | `~/.tart/cache` (about 93 GB for the default two) | pulled from ghcr.io |
 | Logs | `~/Library/Logs/ephemeral-runners.log` | no |
+| VM logs (Tart's and the runner's output) | `$TMPDIR/ephemeral-runners/<vm>.log`, one per VM, capped at 16 MiB and deleted with it | no |
 
 On GitHub, a deployment is the org's GitHub App plus one runner scale set per
 pool. The controller creates the scale sets on first run and reuses them by name
@@ -564,6 +565,9 @@ When a pool has labels, the controller registers those labels alone, so the
 pool's name is not one of them. A pool with no labels has its name as its
 only label. Workflows target labels, never a pool's name. This is routing,
 not separation.
+
+Each VM also keeps a log on the Mac's own disk, outside its VM disk, which
+the controller caps at 16 MiB however much the VM prints.
 
 ## Operating
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Tart wraps the tart CLI.
@@ -79,6 +81,10 @@ func (t *Tart) Configure(ctx context.Context, name string, cpu, memoryMB, diskGB
 	return os.WriteFile(path, data, 0o644)
 }
 
+// startWaitDelay is how long Start's Wait waits, once Tart has exited, for
+// the output Tart's own children may still be writing.
+const startWaitDelay = 5 * time.Second
+
 // Start boots the VM headless, without audio and without a keyboard or
 // pointer. The returned channel yields once the VM has shut down, however that
 // happens.
@@ -91,11 +97,22 @@ func (t *Tart) Start(name string, extraArgs []string, log io.Writer) (<-chan err
 	cmd := exec.Command(t.Bin, args...)
 	cmd.Stdout = log
 	cmd.Stderr = log
+	// A log that isn't a file reaches Tart through a pipe, which a process
+	// Tart started, such as Softnet, can hold open after Tart exits. Wait
+	// stops waiting for it soon after, so the channel still says when the VM
+	// is gone. Tart that exited cleanly still reports no error.
+	cmd.WaitDelay = startWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tart run: %w", err)
 	}
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		exited <- err
+	}()
 	return exited, nil
 }
 
