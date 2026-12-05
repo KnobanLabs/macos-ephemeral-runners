@@ -100,6 +100,24 @@ func TestVMLogWriteErrorIgnored(t *testing.T) {
 	}
 }
 
+// Output that arrives after the log is closed, as a VM stops, is dropped
+// without a warning.
+func TestVMLogClosedQuiet(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "vm.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	var logs bytes.Buffer
+	w := &cappedWriter{w: f, limit: vmLogMax, log: slog.New(slog.NewTextHandler(&logs, nil))}
+	if n, err := w.Write([]byte("late\n")); n != 5 || err != nil {
+		t.Fatalf("Write = %d, %v; want all taken, no error", n, err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("logged for a closed log:\n%s", logs.String())
+	}
+}
+
 // shortWriter takes half of each write and fails the rest, as a disk that
 // fills mid-write does.
 type shortWriter struct{ n int }

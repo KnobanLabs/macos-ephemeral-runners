@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 )
 
@@ -56,7 +58,9 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 func (w *cappedWriter) write(p []byte) {
 	n, err := w.w.Write(p)
 	w.written += n
-	if err != nil && !w.failed {
+	// Output that arrives after serve closed the file, as the VM stops, is
+	// no failure worth a warning.
+	if err != nil && !w.failed && !errors.Is(err, os.ErrClosed) {
 		w.failed = true
 		w.log.Warn("Failed to write the VM's log; output that can't be written is dropped", slog.Any("error", err))
 	}
