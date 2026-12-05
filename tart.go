@@ -145,10 +145,11 @@ func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
 
 // ImageSize reads a local VM's or pulled image's disk size and the space it
 // takes on this Mac, in bytes, from `tart list`, which covers both (`tart
-// get` opens local VMs only). Tart sizes disks in whole GB of 10^9 bytes,
-// so the disk size it reports is exact. The space taken, which it rounds
-// down, is taken as the next GB up, and as the disk size when Tart doesn't
-// report it.
+// get` opens local VMs only). Tart sizes disks in whole GB of 10^9 bytes: a
+// raw disk exactly, an ASIF one through diskutil's decimal G, which can add
+// one 512-byte sector. So the disk size it reports, rounded down, is short
+// by a sector at most. The space taken, which it also rounds down, is taken
+// as the next GB up, and as the disk size when Tart doesn't report it.
 func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, err error) {
 	out, err := t.output(ctx, "list", "--format", "json")
 	if err != nil {
