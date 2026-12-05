@@ -45,6 +45,16 @@ type HostConfig struct {
 	// MaxMacOSVMs caps concurrent macOS guests across all deployments.
 	// Apple's Virtualization.framework refuses to run more than 2.
 	MaxMacOSVMs int `toml:"max_macos_vms"`
+	// VMOverheadMB is memory charged to each VM on top of its pool's
+	// memory_mb, for its Tart and Virtualization.framework processes.
+	VMOverheadMB int `toml:"vm_overhead_mb"`
+	// HoldAfter is how long a VM may wait for room before the host stops
+	// starting others until it fits. 0 never holds.
+	HoldAfter Duration `toml:"hold_after"`
+	// DiskBudgetGB is the disk, in GB of 10^9 bytes, all VMs together may
+	// grow to, each charged its pool's disk_gb or its image's disk size,
+	// whichever is larger. 0 doesn't count disk.
+	DiskBudgetGB int `toml:"disk_budget_gb"`
 
 	// VMPrefix marks VMs owned by this controller. Any local Tart VM whose
 	// name starts with "<prefix>-" is deleted on startup.
@@ -90,8 +100,10 @@ type AppConfig struct {
 
 // Pool is one runner scale set backed by one golden image.
 type Pool struct {
-	// Name is the scale set name, and what workflows put in runs-on.
-	Name   string   `toml:"name"`
+	// Name is the scale set name. It is also what workflows put in
+	// runs-on, but only when Labels is empty.
+	Name string `toml:"name"`
+	// Labels are what workflows put in runs-on, in place of Name.
 	Labels []string `toml:"labels"`
 	Image  string   `toml:"image"`
 	// OS is "macos" or "linux".
@@ -99,7 +111,9 @@ type Pool struct {
 	CPU      int    `toml:"cpu"`
 	MemoryMB int    `toml:"memory_mb"`
 	// DiskGB grows the VM's disk; 0 keeps the image's size. Clones are
-	// copy-on-write, so this costs only what jobs actually write.
+	// copy-on-write, so this costs only what jobs actually write. With
+	// disk_budget_gb set, each VM is charged this or the image's size,
+	// whichever is larger.
 	DiskGB int `toml:"disk_gb"`
 	// FreeDiskGB is the free disk space, in GB (10^9 bytes), a job finds
 	// when it starts; the space above it is reserved at boot. Unset means
@@ -108,8 +122,10 @@ type Pool struct {
 	// SwapMB is the size, in MiB, of the swap file a Linux guest gets at
 	// boot. Unset means defaultSwapMB and 0 means none. macOS guests ignore
 	// it: they use macOS's dynamic swap, as GitHub's macOS runners do.
-	SwapMB     *int `toml:"swap_mb"`
-	MaxRunners int  `toml:"max_runners"`
+	SwapMB *int `toml:"swap_mb"`
+	// MaxRunners caps the pool's VMs. 0 means no cap but the host's
+	// budgets.
+	MaxRunners int `toml:"max_runners"`
 	// MinIdle keeps this many booted runners waiting for jobs. Each one
 	// holds its memory while idle.
 	MinIdle int `toml:"min_idle"`
@@ -204,6 +220,8 @@ func LoadConfig(dir string) (*Config, error) {
 		Host: HostConfig{
 			HostReservedMB: 8 * 1024,
 			MaxMacOSVMs:    2,
+			VMOverheadMB:   512,
+			HoldAfter:      Duration{10 * time.Minute},
 			VMPrefix:       "eph",
 			LogLevel:       "info",
 		},
@@ -294,8 +312,11 @@ func LoadDeployment(path string) (*Deployment, error) {
 func (c *Config) Validate() error {
 	h := c.Host
 	var errs []error
-	if h.MemoryBudgetMB < 0 || h.VCPUBudget < 0 || h.HostReservedMB < 0 {
-		errs = append(errs, errors.New("memory_budget_mb, vcpu_budget and host_reserved_mb must not be negative"))
+	if h.MemoryBudgetMB < 0 || h.VCPUBudget < 0 || h.HostReservedMB < 0 || h.VMOverheadMB < 0 || h.DiskBudgetGB < 0 {
+		errs = append(errs, errors.New("memory_budget_mb, vcpu_budget, host_reserved_mb, vm_overhead_mb and disk_budget_gb must not be negative"))
+	}
+	if h.HoldAfter.Duration < 0 {
+		errs = append(errs, errors.New(`hold_after must not be negative ("0s" never holds)`))
 	}
 	if h.MaxMacOSVMs < 0 || h.MaxMacOSVMs > 2 {
 		errs = append(errs, errors.New("max_macos_vms must be between 0 and 2"))
@@ -349,6 +370,18 @@ func (d *Deployment) Validate() error {
 			errs = append(errs, fmt.Errorf("pool %q: duplicate name", p.Name))
 		}
 		seen[p.Name] = true
+		if n := runnerNameLen(p.Name); p.Name != "" && n > maxRunnerName {
+			errs = append(errs, fmt.Errorf("pool %q: its runners' names would be %d characters (the name plus 9), past the %d GitHub is taken to allow", p.Name, n, maxRunnerName))
+		}
+		// With labels, they are all a workflow can name the pool by, so each
+		// must be usable.
+		for i, l := range p.Labels {
+			if l == "" || strings.TrimSpace(l) != l {
+				errs = append(errs, fmt.Errorf("pool %q: label %q must be non-empty, with no leading or trailing spaces", p.Name, l))
+			} else if slices.ContainsFunc(p.Labels[:i], func(o string) bool { return strings.EqualFold(o, l) }) {
+				errs = append(errs, fmt.Errorf("pool %q: duplicate label %q", p.Name, l))
+			}
+		}
 		if p.OS != "macos" && p.OS != "linux" {
 			errs = append(errs, fmt.Errorf("pool %q: os must be \"macos\" or \"linux\"", p.Name))
 		}
@@ -379,8 +412,11 @@ func (d *Deployment) Validate() error {
 				errs = append(errs, fmt.Errorf("pool %q: set networking with network and network_allow, not %s in run_args", p.Name, a))
 			}
 		}
-		if p.CPU <= 0 || p.MemoryMB <= 0 || p.MaxRunners <= 0 {
-			errs = append(errs, fmt.Errorf("pool %q: cpu, memory_mb and max_runners must be positive", p.Name))
+		if p.CPU <= 0 || p.MemoryMB <= 0 {
+			errs = append(errs, fmt.Errorf("pool %q: cpu and memory_mb must be positive", p.Name))
+		}
+		if p.MaxRunners < 0 {
+			errs = append(errs, fmt.Errorf("pool %q: max_runners must not be negative (0 or unset: no cap)", p.Name))
 		}
 		if p.freeDiskGB() < 0 || p.SwapMB != nil && *p.SwapMB < 0 {
 			errs = append(errs, fmt.Errorf("pool %q: free_disk_gb and swap_mb must not be negative", p.Name))
@@ -388,7 +424,7 @@ func (d *Deployment) Validate() error {
 		if p.DiskGB > 0 && p.freeDiskGB() >= p.DiskGB {
 			errs = append(errs, fmt.Errorf("pool %q: free_disk_gb (%d) must be smaller than disk_gb (%d)", p.Name, p.freeDiskGB(), p.DiskGB))
 		}
-		if p.MinIdle < 0 || p.MinIdle > p.MaxRunners {
+		if p.MinIdle < 0 || (p.MaxRunners > 0 && p.MinIdle > p.MaxRunners) {
 			errs = append(errs, fmt.Errorf("pool %q: min_idle must be between 0 and max_runners", p.Name))
 		}
 	}
@@ -422,12 +458,41 @@ func isDefaultGroup(name string) bool {
 type HostBudget struct {
 	MemoryMB int
 	VCPUs    int
+	// DiskBytes is 0 when disk isn't counted.
+	DiskBytes int64
+	MacOSVMs  int
+}
+
+func (b HostBudget) total() Demand {
+	return Demand{MemoryMB: b.MemoryMB, CPU: b.VCPUs, DiskBytes: b.DiskBytes, MacOS: b.MacOSVMs, Slots: maxSlots}
+}
+
+// Demand is what one VM of pool p takes from the budgets. imageBytes is its
+// image's disk size, or 0 if unknown: the disk charge is the larger of that
+// and the pool's disk_gb, the most the VM's disk can grow to.
+func (h HostConfig) Demand(p Pool, imageBytes int64) Demand {
+	d := Demand{MemoryMB: p.MemoryMB + h.VMOverheadMB, CPU: p.CPU, Slots: 1}
+	if p.isMacOS() {
+		d.MacOS = 1
+	}
+	if h.DiskBudgetGB > 0 {
+		d.DiskBytes = diskCharge(p, imageBytes)
+	}
+	return d
+}
+
+func diskCharge(p Pool, imageBytes int64) int64 {
+	return max(int64(p.DiskGB)*1_000_000_000, imageBytes)
 }
 
 // ResolveBudget fills in budgets left at 0 from this Mac's hardware, and
-// checks that every pool's VM fits.
-func (c *Config) ResolveBudget() (HostBudget, error) {
-	b := HostBudget{MemoryMB: c.Host.MemoryBudgetMB, VCPUs: c.Host.VCPUBudget}
+// checks that one VM of every pool fits an empty host on every budget, a
+// macOS slot and a network slot included, and that every pool's min_idle
+// VMs fit it together. imageBytes gives images' disk sizes by name, where
+// known.
+func (c *Config) ResolveBudget(imageBytes map[string]int64) (HostBudget, error) {
+	b := HostBudget{MemoryMB: c.Host.MemoryBudgetMB, VCPUs: c.Host.VCPUBudget,
+		DiskBytes: int64(c.Host.DiskBudgetGB) * 1_000_000_000, MacOSVMs: c.Host.MaxMacOSVMs}
 	if b.MemoryMB == 0 {
 		total, err := sysctlInt("hw.memsize")
 		if err != nil {
@@ -442,12 +507,40 @@ func (c *Config) ResolveBudget() (HostBudget, error) {
 		}
 		b.VCPUs = int(cores) * 2
 	}
+	total, countDisk := b.total(), b.DiskBytes > 0
+	type poolNeed struct {
+		name       string
+		need, idle Demand
+	}
+	var pools []poolNeed
 	var errs []error
+	var idle Demand
 	for _, d := range c.Deployments {
 		for _, p := range d.Pools {
-			if p.MemoryMB > b.MemoryMB || p.CPU > b.VCPUs {
-				errs = append(errs, fmt.Errorf("%s/%s: one VM (%d MB, %d vCPU) doesn't fit the budget (%d MB, %d vCPU)",
-					d.Name, p.Name, p.MemoryMB, p.CPU, b.MemoryMB, b.VCPUs))
+			pn := poolNeed{name: d.Name + "/" + p.Name, need: c.Host.Demand(p, imageBytes[p.Image])}
+			switch {
+			case countDisk && pn.need.DiskBytes == 0:
+				errs = append(errs, fmt.Errorf("%s: can't tell its image's disk size, which disk_budget_gb needs; set the pool's disk_gb", pn.name))
+			case total.count(pn.need, countDisk) < 1:
+				errs = append(errs, fmt.Errorf("%s: one VM (%s, vm_overhead_mb included) doesn't fit the budget (%s)",
+					pn.name, pn.need, total))
+			}
+			for range p.MinIdle {
+				pn.idle = pn.idle.plus(pn.need)
+			}
+			idle = idle.plus(pn.idle)
+			pools = append(pools, pn)
+		}
+	}
+	// Idle VMs are kept whatever else waits, even a hold, so they must fit
+	// at once and leave room for one VM of every other pool.
+	if idle.exceeds(total, countDisk) {
+		errs = append(errs, fmt.Errorf("every pool's min_idle VMs together (%s) don't fit the budget (%s)", idle, total))
+	} else if len(errs) == 0 {
+		for _, pn := range pools {
+			if room := total.minus(idle.minus(pn.idle)); room.count(pn.need, countDisk) < 1 {
+				errs = append(errs, fmt.Errorf("%s: one VM (%s) doesn't fit beside the other pools' min_idle VMs (%s of the budget's %s)",
+					pn.name, pn.need, idle.minus(pn.idle), total))
 			}
 		}
 	}

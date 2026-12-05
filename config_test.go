@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -78,7 +79,7 @@ vcpu_budget = 16
 	if got := cfg.Deployments[1].Pools[1].RunnerDir; got != "/home/admin/actions-runner" {
 		t.Fatalf("runner dir default = %s", got)
 	}
-	b, err := cfg.ResolveBudget()
+	b, err := cfg.ResolveBudget(nil)
 	if err != nil || b.MemoryMB != 20000 || b.VCPUs != 16 {
 		t.Fatalf("budget = %+v, %v", b, err)
 	}
@@ -110,7 +111,7 @@ func TestBudgetMustFitEveryPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.ResolveBudget(); err == nil || !strings.Contains(err.Error(), "acme/mac") {
+	if _, err := cfg.ResolveBudget(nil); err == nil || !strings.Contains(err.Error(), "acme/mac") {
 		t.Fatalf("expected the 8 GB macOS pool not to fit, got %v", err)
 	}
 }
@@ -166,17 +167,62 @@ func TestDeploymentName(t *testing.T) {
 }
 
 func TestVMNameRoundTrip(t *testing.T) {
-	name := vmName("eph", "acme", "ubuntu-arm", "1a2b3c4d")
+	runner := runnerName("ubuntu-arm", "1a2b3c4d")
+	if runner != "ubuntu-arm-1a2b3c4d" {
+		t.Fatalf("runnerName = %s", runner)
+	}
+	name := vmName("eph", "acme", runner)
 	if name != "eph-acme-ubuntu-arm-1a2b3c4d" {
 		t.Fatalf("vmName = %s", name)
 	}
-	if d, ok := vmDeployment("eph", name); !ok || d != "acme" {
-		t.Fatalf("vmDeployment = %q, %v", d, ok)
+	// Reading a VM's name gives back what made it.
+	if d, r, ok := vmDeployment("eph", name); !ok || d != "acme" || r != runner {
+		t.Fatalf("vmDeployment = %q, %q, %v", d, r, ok)
 	}
 	for _, other := range []string{"ephx-acme-mac-1", "my-vm", "ghcr.io/cirruslabs/macos-tahoe-xcode:latest"} {
-		if _, ok := vmDeployment("eph", other); ok {
+		if _, _, ok := vmDeployment("eph", other); ok {
 			t.Errorf("%q should not belong to this controller", other)
 		}
+	}
+}
+
+// A runner registers under <pool>-<random>, well short of its VM's name for
+// a long pool name; a leftover VM's runner is looked for under that name and
+// then under the whole VM name, which earlier versions registered.
+func TestRunnerNames(t *testing.T) {
+	pool := "acme-macos-arm64-cpu4-ram16-disk90-xcode-tahoe-7c1e"
+	runner := runnerName(pool, "1a2b3c4d")
+	vm := vmName("eph", "acmecorp", runner)
+	if len(runner) != runnerNameLen(pool) || len(runner) != len(pool)+9 || len(runner) > maxRunnerName {
+		t.Fatalf("runner name %q is %d characters", runner, len(runner))
+	}
+	if len(vm) <= maxRunnerName {
+		t.Fatalf("the test's VM name %q should be past the limit", vm)
+	}
+	if got := leftoverRunnerNames("eph", vm); !slices.Equal(got, []string{runner, vm}) {
+		t.Fatalf("leftoverRunnerNames = %v", got)
+	}
+	// An old VM, whose runner took the VM's name, is found by its second name.
+	old := "eph-acmecorp-tart-ubuntu-arm64-1a2b3c4d"
+	if got := leftoverRunnerNames("eph", old); !slices.Equal(got, []string{"tart-ubuntu-arm64-1a2b3c4d", old}) {
+		t.Fatalf("leftoverRunnerNames(old) = %v", got)
+	}
+}
+
+// A pool whose runners' names would pass maxRunnerName is refused.
+func TestPoolNameFitsRunnerNameLimit(t *testing.T) {
+	pool := func(name string) string {
+		return deploymentTOML("https://github.com/acme") + "\n[[pool]]\nname = \"" + name + "\"\nos = \"linux\"\nimage = \"ghcr.io/example/ubuntu:24.04\"\ncpu = 2\nmemory_mb = 4096\nlabels = [\"x\"]\n"
+	}
+	longest := strings.Repeat("p", maxRunnerName-9) // 55 + "-" + 8 hex = 64
+	if _, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": pool(longest)})); err != nil {
+		t.Fatalf("a %d-character pool name was refused: %v", len(longest), err)
+	}
+	if _, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": pool(longest + "p")})); err == nil || !strings.Contains(err.Error(), "runner") {
+		t.Fatalf("a %d-character pool name was accepted: %v", len(longest)+1, err)
+	}
+	if err := validateConfig([]string{filepath.Join(writeConfigDir(t, "", map[string]string{"acme": pool(longest + "p")}), "deployments", "acme.toml")}); err == nil {
+		t.Fatal("validate-config accepted it")
 	}
 }
 

@@ -31,8 +31,10 @@ private_key_path = "~/.config/ephemeral-runners/keys/YOUR-DEPLOYMENT-NAME.pem"
 # This line must then go above the [github_app] table:
 #   token_command = "security find-generic-password -s ephemeral-runners-<name> -w"
 
-# Each pool is a runner scale set; its name is what workflows put in runs-on.
-# Name pools by OS and CPU architecture (and an org prefix if you like):
+# Each pool is a runner scale set. Workflows put its name in runs-on, or,
+# when it has `labels = [...]`, one of those labels: the name is then not a
+# label at all. Name pools by OS and CPU architecture (and an org prefix if
+# you like):
 # these Linux VMs are ARM64, so an x86 Linux host elsewhere can register
 # <org>-ubuntu-x64 alongside without a clash. Two controllers can't serve
 # the same pool name in the same org. Don't use GitHub-hosted labels such as
@@ -51,9 +53,12 @@ memory_mb = 7168
 # Free disk at job start, in GB, like the hosted runners (the default; 0
 # turns it off). The space above it is reserved when the VM boots.
 # free_disk_gb = 14
-max_runners = 2
+# Optional cap on this pool's VMs. Left out (or 0), only the host's budgets
+# and Apple's 2 macOS guests limit it. See "Capacity" in the README.
+# max_runners = 2
 # Booted VMs kept waiting for jobs. Skips the ~30 s macOS boot, but each
-# one holds its memory and CPU while idle.
+# one holds its memory and CPU while idle. Every pool's idle VMs must fit
+# the host together.
 min_idle = 0
 # "isolated" (the default): the internet only, not this Mac, your local
 # network, NAS or other VMs; needs Softnet set up (see the README). "shared":
@@ -77,8 +82,12 @@ disk_gb = 80
 # (the defaults; 0 turns either off).
 # free_disk_gb = 14
 # swap_mb = 3072
-# An upper bound; the host budget usually limits concurrency first.
-max_runners = 16
+# Optional cap on this pool's VMs. Left out (or 0), only the host's budgets
+# limit it: as many start as fit.
+# max_runners = 16
 min_idle = 0
 # Run x86_64 Linux binaries through Rosetta (needs binfmt setup in a job):
 # run_args = ["--rosetta", "rosetta"]
+
+# Pools of other sizes share the host's budgets: a small job starts beside a
+# big one wherever it fits. See "Pools of several sizes" in the README.

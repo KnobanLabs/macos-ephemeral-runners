@@ -31,9 +31,13 @@ func (s runnerState) String() string {
 
 // runner is one VM serving exactly one job.
 type runner struct {
+	// name is the runner's name on GitHub, vm its Tart VM's and log's.
 	name     string
+	vm       string
 	cancel   context.CancelFunc
 	finished chan struct{} // closed once the VM is gone
+	// request is the VM's place in the host's queue.
+	request *hostRequest
 
 	mu        sync.Mutex
 	state     runnerState
@@ -200,7 +204,7 @@ func (p Pool) guestReserve() []string {
 // runVM takes a runner from capacity to teardown. It never returns until the
 // VM is deleted and its registration is gone.
 func (c *poolController) runVM(ctx context.Context, r *runner) {
-	log := c.log.With(slog.String("runner", r.name))
+	log := c.log.With(slog.String("runner", r.name), slog.String("vm", r.vm))
 	defer close(r.finished)
 
 	err := c.serve(ctx, log, r)
@@ -228,15 +232,21 @@ func (c *poolController) runVM(ctx context.Context, r *runner) {
 }
 
 func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner) error {
-	lease, err := c.host.Acquire(ctx, c.pool.MemoryMB, c.pool.CPU, c.pool.isMacOS())
+	lease, err := c.host.Wait(ctx, r.request)
 	if err != nil {
 		return err
 	}
 	defer c.host.Release(lease)
+	// Pulling the image again while this VM waited can have grown its disk
+	// past what it was charged; it then goes back for the next poll to
+	// charge afresh.
+	if need := c.demand(ctx); need.DiskBytes > lease.need.DiskBytes {
+		return fmt.Errorf("the image's disk grew to %s while this VM waited, past the %s it was charged", need, lease.need)
+	}
 
 	// The check at startup isn't enough: a Softnet upgraded while the
 	// controller runs has lost its setuid bit, and every VM would boot only
-	// to fail. It comes after Acquire, which can wait for hours.
+	// to fail. It comes after the host's grant, which can take hours.
 	if c.pool.isolated() {
 		if err := CheckSoftnet(); err != nil {
 			return err
@@ -250,24 +260,24 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 
 	log.Info("Creating VM", slog.String("image", c.pool.Image), slog.Int("slot", lease.Slot))
 	start := time.Now()
-	if err := c.tart.Clone(ctx, c.pool.Image, r.name); err != nil {
+	if err := c.tart.Clone(ctx, c.pool.Image, r.vm); err != nil {
 		return err
 	}
 	defer func() {
 		cctx, cancel := cleanupCtx()
 		defer cancel()
-		_ = c.tart.Stop(cctx, r.name)
-		if err := c.tart.Delete(cctx, r.name); err != nil {
+		_ = c.tart.Stop(cctx, r.vm)
+		if err := c.tart.Delete(cctx, r.vm); err != nil {
 			log.Error("Failed to delete VM", slog.Any("error", err))
 			return
 		}
 		log.Info("VM deleted")
 	}()
-	if err := c.tart.Configure(ctx, r.name, c.pool.CPU, c.pool.MemoryMB, c.pool.DiskGB, lease.Slot); err != nil {
+	if err := c.tart.Configure(ctx, r.vm, c.pool.CPU, c.pool.MemoryMB, c.pool.DiskGB, lease.Slot); err != nil {
 		return err
 	}
 
-	vmLog, err := os.Create(filepath.Join(c.logDir, r.name+".log"))
+	vmLog, err := os.Create(filepath.Join(c.logDir, r.vm+".log"))
 	if err != nil {
 		return err
 	}
@@ -278,23 +288,23 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 	// Everything written to the VM's log goes through vmOut, which caps it:
 	// the job controls much of what the VM, its commands and its runner print.
 	vmOut := &cappedWriter{w: vmLog, limit: vmLogMax, log: log}
-	exited, err := c.tart.Start(r.name, c.pool.tartRunArgs(), vmOut)
+	exited, err := c.tart.Start(r.vm, c.pool.tartRunArgs(), vmOut)
 	if err != nil {
 		return err
 	}
-	if err := c.waitGuestAgent(ctx, r.name, exited); err != nil {
+	if err := c.waitGuestAgent(ctx, r.vm, exited); err != nil {
 		return err
 	}
 	log.Info("VM booted", slog.Duration("took", time.Since(start).Round(time.Second)))
 	if len(c.pool.DNS) > 0 {
-		if _, err := c.tart.Exec(ctx, r.name, nil, append([]string{"/bin/sh", "-c", c.pool.guestSetDNS(), "eph"}, c.pool.DNS...)...); err != nil {
+		if _, err := c.tart.Exec(ctx, r.vm, nil, append([]string{"/bin/sh", "-c", c.pool.guestSetDNS(), "eph"}, c.pool.DNS...)...); err != nil {
 			return fmt.Errorf("set guest DNS: %w", err)
 		}
 	}
 	// A guest left with more free disk or less swap than asked still runs
 	// its job: a workflow that checks its runner sees the difference.
 	if argv := c.pool.guestReserve(); argv != nil {
-		out, err := c.tart.Exec(ctx, r.name, nil, argv...)
+		out, err := c.tart.Exec(ctx, r.vm, nil, argv...)
 		vmOut.Write(out)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -319,7 +329,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 		// GitHub doesn't refuse because a job is still running on it.
 		cctx, cancel := cleanupCtx()
 		defer cancel()
-		_ = c.tart.Stop(cctx, r.name)
+		_ = c.tart.Stop(cctx, r.vm)
 		err := c.client.RemoveRunner(cctx, int64(jit.Runner.ID))
 		if err != nil && !isNotFound(err) {
 			log.Warn("Failed to remove runner registration", slog.Any("error", err))
@@ -328,7 +338,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 
 	ready := make(chan struct{})
 	runnerOut := &watchWriter{w: vmOut, needle: []byte("Listening for Jobs"), found: ready}
-	runnerExited, err := c.tart.ExecAsync(r.name, strings.NewReader(jit.EncodedJITConfig+"\n"), runnerOut,
+	runnerExited, err := c.tart.ExecAsync(r.vm, strings.NewReader(jit.EncodedJITConfig+"\n"), runnerOut,
 		"sh", "-c", guestLauncher, "eph", c.pool.RunnerDir, c.pool.RunnerUser)
 	if err != nil {
 		return fmt.Errorf("start runner: %w", err)

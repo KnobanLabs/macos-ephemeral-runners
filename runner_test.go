@@ -30,11 +30,12 @@ func TestServeChecksSoftnetBeforeEachIsolatedVM(t *testing.T) {
 
 	c := &poolController{
 		pool: Pool{Network: "isolated", MemoryMB: 1024, CPU: 1},
-		host: NewHost(8192, 4, 2),
+		host: NewHost(HostBudget{MemoryMB: 8192, VCPUs: 4, MacOSVMs: 2}, 0, slog.New(slog.DiscardHandler)),
 		tart: &Tart{Bin: tart},
 		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	err := c.serve(context.Background(), c.log, &runner{name: "eph-test"})
+	r := &runner{name: "test-1a2b3c4d", vm: "eph-acme-test-1a2b3c4d", request: c.host.Request("acme/test", Demand{MemoryMB: 1024, CPU: 1})}
+	err := c.serve(context.Background(), c.log, r)
 	if err == nil || !strings.Contains(err.Error(), "setuid") || !strings.Contains(err.Error(), "sudo chmod u+s") {
 		t.Fatalf("serve = %v, want the setuid error with its fix", err)
 	}

@@ -29,7 +29,7 @@ flowchart TB
 
     subgraph mac["Your Mac"]
         listen["ephemeral-runners<br/>one listener per pool,<br/>long-polling for jobs"]
-        host[("Shared capacity<br/>memory · vCPUs · max 2 macOS VMs")]
+        host[("Shared capacity<br/>memory · vCPUs · disk · max 2 macOS VMs")]
 
         subgraph job["For each job: a fresh VM"]
             direction LR
@@ -59,11 +59,15 @@ flowchart TB
   the runner exits, or after `job_timeout`, whichever comes first. VMs left
   over from a crash or power loss are deleted on the next start.
 - **Capacity:** every pool of every deployment draws from one memory budget
-  and one vCPU budget, both derived from the Mac's hardware unless set. Grants
-  are first come, first served across all of them, so a large VM isn't
-  starved by smaller ones and an idle org's share goes to a busy one.
-  macOS guests are capped at 2 per Mac, Apple's limit. Each slot has a fixed
-  MAC address so VM churn can't exhaust the Mac's DHCP leases.
+  and one vCPU budget, both derived from the Mac's hardware unless set (and
+  a disk budget, if you set one), so an idle org's share goes to a busy one.
+  Any waiting VM that fits starts, so small jobs pass a big one; one that has
+  waited too long holds the Mac until it fits, so a big VM isn't starved by
+  small ones. Each pool asks GitHub only for the jobs it can start. macOS
+  guests are capped at 2 per Mac, Apple's limit, and a macOS job waiting for
+  one of those never holds up Linux ones. Each VM gets one of a fixed set of
+  MAC addresses so VM churn can't exhaust the Mac's DHCP leases. See
+  [Capacity](#capacity).
 - **Sleep:** the Mac may sleep. VMs pause with it, and the controller
   reconnects to GitHub on wake. Jobs running when it slept may fail if the
   sleep outlasts GitHub's runner timeout.
@@ -73,8 +77,20 @@ flowchart TB
 ```yaml
 jobs:
   build:
-    runs-on: tart-ubuntu-arm64   # a pool name from your deployment's config
+    runs-on: tart-ubuntu-arm64   # a pool's label, or its name when it has no labels
 ```
+
+A pool with `labels` registers those labels alone: its name is then not
+one of them, so a workflow that targets a pool by its name while the pool also
+has labels must add the name to `labels`. Do that, or move such workflows
+to a label, before updating a Mac from a version that also registered the
+name: jobs queued under a name that stops being a label wait for a runner
+nobody serves. `ephemeral-runners check`, which `install.sh` runs, prints
+the labels GitHub holds for each pool's scale set, and which change on the
+controller's next start.
+
+For what labels route and don't separate, and how to run jobs of several
+sizes, see [Pools of several sizes](#pools-of-several-sizes).
 
 **Linux is ARM64.** GitHub's `ubuntu-latest` is x86_64; these are closer to
 `ubuntu-24.04-arm`. Setup actions pick ARM64 builds automatically, but x86-only
@@ -228,15 +244,19 @@ afterwards, so workflows don't change when the Mac or the maintainer does.
    Pass several configs to install several deployments at once.
 
 6. **Verify.** Copy `examples/smoke_test.yaml` into `.github/workflows/` of a
-   **private** repo that can use the runners, and run it with your pool names:
+   **private** repo that can use the runners, and run it with what your
+   pools answer to in `runs-on`: each pool's name, or one of its labels if it
+   has any (`check` prints them):
 
    ```bash
    gh workflow run smoke_test.yaml -R <org>/<private-repo> -f pools='["<pool-1>", "<pool-2>"]'
    ```
 
-   It runs 3 jobs per pool and fails if any job sees another's files.
-   Afterwards `tart list` shows no `eph-*` VMs, and the org's Settings →
-   Actions → Runners page lists no leftover runners.
+   It runs 3 jobs per pool and fails if any job sees another's files. A
+   label that several Macs share sends the jobs to any of them, so the test
+   then covers that size, not one Mac. Afterwards `tart list` shows no
+   `eph-*` VMs, and the org's Settings → Actions → Runners page lists no
+   leftover runners.
 
 ### Creating the GitHub App
 
@@ -298,11 +318,16 @@ Install each deployment; the one controller serves them all:
 ./scripts/install.sh path/to/acme.toml   # adds acme; deployments already installed stay
 ```
 
-- **Shared:** the memory and vCPU budgets, the 2-VM macOS cap and the images.
-  Whichever org has jobs waiting gets the capacity, first come, first served.
-- **Separate:** GitHub App, key, pools and `job_timeout`. VM and runner names
-  include the deployment (`eph-acme-tart-ubuntu-arm64-1a2b3c4d`), so each org only
-  ever sees its own runners.
+- **Shared:** the budgets, the 2-VM macOS cap and the images. Whichever org
+  has jobs waiting gets the capacity, as [Capacity](#capacity) describes.
+- **Separate:** GitHub App, key, pools and `job_timeout`. Each org only ever
+  sees its own runners. A VM and its log are named after the deployment,
+  pool and a random suffix (`eph-acme-tart-ubuntu-arm64-1a2b3c4d`); its
+  runner registers on GitHub without the prefix and deployment
+  (`tart-ubuntu-arm64-1a2b3c4d`), which keeps runner names within GitHub's
+  limit, presumed to be 64 characters like those of its hosted runners. So a
+  pool's name may be at most 55 characters: `check` and `validate-config`
+  refuse a longer one.
 - **Pool names** only need to be unique within an org. Two deployments can't
   register the same pool for the same org; `install.sh` rejects that.
 - **Removing one** stops serving it and deletes its scale sets from GitHub;
@@ -331,8 +356,9 @@ Install each deployment; the one controller serves them all:
 4. If repurposing the old Mac: `rm -rf ~/.tart ~/.config/ephemeral-runners ~/.local/bin/ephemeral-runners`.
 
 **To a new org:** [create the GitHub App](#creating-the-github-app) there, add
-a deployment config for it, and install it alongside the old one. Pool names are just labels; keep the old ones if workflows already use
-them. When the old org no longer needs the runners,
+a deployment config for it, and install it alongside the old one. Keep the
+old pools' labels (or names, for pools without labels) if workflows already
+use them. When the old org no longer needs the runners,
 `./scripts/remove-deployment.sh <old>` and delete its GitHub App.
 
 **To a new maintainer:** nothing belongs to the previous person. The new
@@ -388,29 +414,171 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Capacity
 
-Left unset, the budgets come from the Mac running the controller:
+Every pool of every deployment on a Mac draws from the same budgets. To
+change one, copy `host.example.toml` to
+`~/.config/ephemeral-runners/host.toml` and edit it:
 
-- **Memory:** total RAM minus `host_reserved_mb` (8 GB by default).
-- **vCPUs:** 2 × physical cores. VMs rarely keep every vCPU busy, but beyond
-  that jobs slow each other down more than extra concurrency helps.
+| Setting | Default | What it does |
+|---|---|---|
+| `memory_budget_mb` | RAM minus `host_reserved_mb` (8 GB) | memory all VMs together may have, each VM's overhead included |
+| `vcpu_budget` | 2 × physical cores | vCPUs all VMs together may have |
+| `max_macos_vms` | 2 | macOS guests at once, Apple's limit |
+| `vm_overhead_mb` | 512 | memory charged to each VM on top of its pool's `memory_mb`, for its Tart and Virtualization.framework processes |
+| `disk_budget_gb` | 0, not counted | GB (10^9 bytes) all VMs' disks together may grow to, each charged its pool's `disk_gb` or its image's disk size, whichever is larger |
+| `hold_after` | `"10m"` | how long a VM may wait for room before nothing else starts until it fits; `"0s"` never holds |
 
-To override either, or the macOS cap, copy `host.example.toml` to
-`~/.config/ephemeral-runners/host.toml` and edit it. `ephemeral-runners check`
-prints the budget in use. With the example pools (macOS 3 vCPU / 7 GB, Ubuntu
-2 vCPU / 8 GB), across all deployments:
+Every VM also takes one of 250 network slots, each with a MAC address of its
+own. VMs rarely keep every vCPU busy, but beyond 2 per core jobs slow each
+other down more than extra concurrency helps. **Set `disk_budget_gb` on any
+Mac whose disk also serves anything else**, which is most: Tart keeps the
+VMs' disks in `~/.tart` (or `TART_HOME`), on the Mac's own disk.
+
+**How VMs start.** Any waiting VM that fits starts, oldest first, so a
+small job starts beside a big one that is still waiting for room. Once a VM
+has waited `hold_after` without fitting, nothing else starts until it does:
+the jobs already running end and leave it their room, so it waits at most
+about `hold_after` plus the longest of them, which `job_timeout` bounds
+(leave `job_timeout` set when `hold_after` is). One VM holds the Mac at a
+time, the oldest when the hold starts, and it keeps the hold until it
+starts or is given up. The log says `Holding for <deployment>/<pool> since <time>`
+and, once it starts or is given up, `Hold released after <duration>`, with
+`started` saying which.
+
+**macOS guests.** A macOS VM also needs one of the `max_macos_vms`. While
+none is free it holds no one, however long it has waited: Linux VMs keep
+starting, and other macOS VMs can't start without one either. Once one is
+free, it starts like any other VM, and holds the Mac if it still lacks room
+after `hold_after`. So its wait is its wait for a macOS guest to finish, plus
+at most about the longest running job. A VM already holding the Mac keeps
+the hold until it starts, and nothing else starts meanwhile, a macOS VM
+that has waited longer included; that VM's wait then adds the rest of the
+hold.
+
+**What each pool asks GitHub for.** Each pool tells GitHub how many of its
+jobs it can take: the VMs it has, plus as many more as would start now, or,
+when none would, its next job, which waits on the Mac for room (and is the
+one a hold is for). A macOS pool never counts more than the free macOS
+guests. GitHub keeps the rest in its queue, where another Mac serving the
+same label can take them. It hears the new figure with the pool's next poll,
+so a burst can still hand a Mac a few jobs more than fit; they wait their
+turn. While a job waits on the Mac, GitHub may take it back and assign it
+again a moment later (it does so a few minutes in when no runner has come);
+its VM keeps its place, and the time it has waited, through that. Runners a
+pool has more of than jobs go once its demand has been lower for a minute,
+at the pool's next poll after that (up to about two minutes in all). A
+pool's `max_runners` is an optional cap on top: left out, or 0, only the
+budgets limit it.
+
+**What's refused.** `ephemeral-runners check`, and the controller at start,
+print the budgets, the hold, and how many VMs of each pool fit at once on an
+empty Mac. They refuse a pool whose one VM can't fit an empty Mac on any
+budget it counts (its `memory_mb` plus `vm_overhead_mb`, its `cpu`, a macOS
+guest for a macOS pool, and its disk when `disk_budget_gb` is set), and
+`min_idle` VMs that don't all fit at once or leave no room for one VM of
+each other pool (idle VMs stay through a hold, so that VM could otherwise
+never start). With `disk_budget_gb` set, they also refuse a pool with no
+`disk_gb` whose image's size Tart can't tell. If pulling an image again
+makes its disk bigger than `disk_budget_gb`, its pool takes no jobs and logs
+an error until the image or the budget changes; the other pools carry on.
+
+Memory is the budget to be careful with: VMs get what they're given, and a
+Mac that runs short swaps and slows everything on it. The budget counts each
+VM's `memory_mb` and its `vm_overhead_mb`, so leave `host_reserved_mb` (or
+set `memory_budget_mb`) for what macOS and anything else on the Mac need.
+
+Clones are copy-on-write, so a VM costs the Mac only the disk its job
+writes, up to its disk's size: the pool's `disk_gb`, or its image's (the
+macOS image above is 140 GB). Each VM also keeps a log on the Mac's own
+disk, outside its VM disk, which the controller caps at 16 MiB however much
+the VM prints. With `disk_budget_gb` set, each VM is charged the most its
+disk can grow to, that size, and no more VMs start than the budget holds;
+the log's 16 MiB isn't counted. Left at 0, nothing stops VMs filling the
+disk, so `check` and the controller at start warn when the most VMs the
+budgets allow, each at its disk's size, plus room to pull the images again,
+is more than Tart's disk has free.
+
+With the example pools (macOS 3 vCPU / 7 GB, Ubuntu 2 vCPU / 8 GB) and the
+default overhead, across all deployments:
 
 | Mac | Budget | Fits at once |
 |---|---|---|
-| 24 GB, 8 cores | 16 GB, 16 vCPU | 2 macOS, or 1 macOS + 1 Ubuntu, or 2 Ubuntu |
+| 24 GB, 8 cores | 16 GB, 16 vCPU | 2 macOS, or 1 macOS + 1 Ubuntu, or 1 Ubuntu |
 | 36 GB, 14 cores | 28 GB, 28 vCPU | 2 macOS + 1 Ubuntu, or 1 macOS + 2 Ubuntu, or 3 Ubuntu |
-| 64 GB, 16 cores | 56 GB, 32 vCPU | 2 macOS + 5 Ubuntu, or 7 Ubuntu |
-| 128 GB, 24 cores | 120 GB, 48 vCPU | 2 macOS + 13 Ubuntu, or 15 Ubuntu |
+| 64 GB, 16 cores | 56 GB, 32 vCPU | 2 macOS + 4 Ubuntu, or 6 Ubuntu |
+| 128 GB, 24 cores | 120 GB, 48 vCPU | 2 macOS + 12 Ubuntu, or 14 Ubuntu |
 
-A pool's `max_runners` is an upper bound on top of the budgets. Jobs beyond
-what fits wait in GitHub's queue.
+## Pools of several sizes
 
-Each VM also keeps a log on the Mac's own disk, outside its VM disk, which
-the controller caps at 16 MiB however much the VM prints.
+Jobs differ: a lint step needs 2 vCPUs and a few GB, a browser suite or a
+cluster in Docker much more. Give each size a pool of its own, and each job
+the smallest that suits it. The pools share the Mac's budgets, so small jobs
+fill the room a big one leaves, and the hold (see [Capacity](#capacity))
+makes sure a big one still gets its turn. Linux guests also fill the memory
+the macOS ones leave.
+
+One label per size, shared by every Mac that serves it, lets a workflow name
+a size without naming a Mac. A pool's `name` is its scale set's, which two
+controllers can't share. End each pool's name in a short random suffix per
+Mac, as in `acme-ubuntu-arm64-small-7c1e`, not in the Mac's name. Names
+must be unique in a runner group, and a random suffix keeps the Mac's name
+out of runner names and job logs. Give pools on different Macs the same
+labels, and target the labels.
+
+```toml
+# deployments/acme.toml on one Mac; another Mac's names end in, say, -3f9a.
+[[pool]]
+name = "acme-ubuntu-arm64-small-7c1e"
+labels = ["acme-ubuntu-arm64-small"]
+os = "linux"
+image = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
+cpu = 2
+memory_mb = 4096
+disk_gb = 80
+
+[[pool]]
+name = "acme-ubuntu-arm64-large-7c1e"
+labels = ["acme-ubuntu-arm64-large"]
+os = "linux"
+image = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
+cpu = 4
+memory_mb = 16384
+disk_gb = 120
+free_disk_gb = 90
+
+[[pool]]
+name = "acme-macos-arm64-7c1e"
+labels = ["acme-macos-arm64"]
+os = "macos"
+image = "ghcr.io/cirruslabs/macos-tahoe-xcode:latest"
+cpu = 3
+memory_mb = 7168
+```
+
+```yaml
+jobs:
+  lint:
+    runs-on: acme-ubuntu-arm64-small
+  e2e:
+    runs-on: acme-ubuntu-arm64-large
+  ios:
+    runs-on: acme-macos-arm64
+```
+
+Each pool asks GitHub only for the jobs it can start, plus its next one, so
+a job for a size that's full on one Mac can still go to another.
+
+**A label isn't a security boundary.** It picks a size, not who may use it.
+Every repository the runner group admits can name any of its labels in
+`runs-on`, and any runner registered in the group can claim any label
+(anyone with the GitHub App's key can register one), so jobs that need
+separation use a separate runner group, and with it a deployment of their
+own. And as everywhere here: [never let public repositories use these
+runners](#security-model).
+
+When a pool has labels, the controller registers those labels alone, so the
+pool's name is not one of them. A pool with no labels has its name as its
+only label. Workflows target labels, never a pool's name. This is routing,
+not separation.
 
 ## Operating
 

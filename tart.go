@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,19 @@ func (t *Tart) run(ctx context.Context, stdin io.Reader, args ...string) ([]byte
 		return out.Bytes(), fmt.Errorf("tart %s: %w: %s", args[0], err, strings.TrimSpace(out.String()))
 	}
 	return out.Bytes(), nil
+}
+
+// output runs tart and returns its stdout alone, for output it parses, so a
+// warning on stderr can't break it.
+func (t *Tart) output(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, t.Bin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("tart %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
 }
 
 func (t *Tart) Clone(ctx context.Context, image, name string) error {
@@ -128,10 +142,14 @@ type tartVM struct {
 	Name   string `json:"Name"`
 	Source string `json:"Source"`
 	State  string `json:"State"`
+	// Disk is the VM's disk size and Size the space it takes on this Mac,
+	// both in whole GB of 10^9 bytes, or null when Tart can't tell.
+	Disk json.RawMessage `json:"Disk"`
+	Size json.RawMessage `json:"Size"`
 }
 
 func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
-	out, err := t.run(ctx, nil, "list", "--source", source, "--format", "json")
+	out, err := t.output(ctx, "list", "--source", source, "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +158,53 @@ func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
 		return nil, fmt.Errorf("parse tart list: %w", err)
 	}
 	return vms, nil
+}
+
+// ImageSize reads a local VM's or pulled image's disk size and the space it
+// takes on this Mac, in bytes, from `tart list`, which covers both (`tart
+// get` opens local VMs only). Tart sizes disks in whole GB of 10^9 bytes: a
+// raw disk exactly, an ASIF one through diskutil's decimal G, which can add
+// one 512-byte sector. So the disk size it reports, rounded down, is short
+// by a sector at most. The space taken, which it also rounds down, is taken
+// as the next GB up, and as the disk size when Tart doesn't report it.
+func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, err error) {
+	out, err := t.output(ctx, "list", "--format", "json")
+	if err != nil {
+		return 0, 0, err
+	}
+	var vms []tartVM
+	if err := json.Unmarshal(out, &vms); err != nil {
+		return 0, 0, fmt.Errorf("parse tart list: %w", err)
+	}
+	for _, vm := range vms {
+		if vm.Name != name {
+			continue
+		}
+		gb, ok := tartGB(vm.Disk)
+		if !ok {
+			return 0, 0, fmt.Errorf("tart list reports no disk size for %s", name)
+		}
+		disk = int64(math.Floor(gb)) * 1_000_000_000
+		if gb, ok := tartGB(vm.Size); ok {
+			return disk, (int64(math.Floor(gb)) + 1) * 1_000_000_000, nil
+		}
+		return disk, disk, nil
+	}
+	return 0, 0, fmt.Errorf("tart list has no %s", name)
+}
+
+// tartGB reads a size Tart reports in GB, a number or a string such as
+// "17.234".
+func tartGB(raw json.RawMessage) (float64, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		s = string(raw)
+	}
+	gb, err := strconv.ParseFloat(s, 64)
+	if err != nil || gb <= 0 {
+		return 0, false
+	}
+	return gb, true
 }
 
 func tartHome() string {
