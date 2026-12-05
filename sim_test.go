@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -22,7 +23,8 @@ import (
 // the waiting VM through that (takeBackGrace), so the host sees nothing,
 // which is the day above. The "restarted" days show what a VM that went and
 // came back would cost: its wait starting over at each take-back, a bound
-// 10 minutes longer.
+// 10 minutes longer. These days drive the host alone;
+// TestPoolTakeBacksUnderLoad drives the controller through take-backs.
 func TestHostDayOfJobs(t *testing.T) {
 	for seed := range uint64(20) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { simulateDay(t, seed, false) })
@@ -214,4 +216,69 @@ func TestHostHoldEndsStarvation(t *testing.T) {
 		}
 		t.Logf("hold_after %s: the large VM waited %s", c.holdAfter, waited)
 	}
+}
+
+// The same stream of small jobs, with the large job's pool driven through
+// its controller as GitHub drives it: the job assigned, then taken back 5
+// and 10 minutes later and assigned again a second after each, with a poll
+// every 50 seconds in between. The controller keeps the job's VM through the
+// take-backs (keepFor), so the hold comes at hold_after from the first
+// assignment, and the job starts within hold_after plus the longest small
+// job. A VM let go at each take-back would wait about 10 minutes longer.
+func TestPoolTakeBacksUnderLoad(t *testing.T) {
+	const (
+		holdAfter = 10 * time.Minute
+		smallRun  = 5 * time.Minute
+	)
+	h, clk, logs := testHost(t, HostBudget{MemoryMB: 32768, VCPUs: 32, MacOSVMs: 2}, holdAfter)
+	var smalls []*hostRequest
+	started := func() {
+		smalls = slices.DeleteFunc(smalls, func(r *hostRequest) bool {
+			if granted(r) {
+				clk.AfterFunc(smallRun, func() { h.Release(r.lease) })
+				return true
+			}
+			return false
+		})
+	}
+	for at := time.Duration(0); at < 4*time.Hour; at += time.Minute {
+		clk.AfterFunc(at, func() { smalls = append(smalls, h.Request("small", small)) })
+	}
+	start := clk.Now()
+	for clk.step(start.Add(10 * time.Minute)) {
+		started()
+	}
+
+	c, _, _ := testPool(t, h, Pool{Name: "large", OS: "linux", CPU: 4, MemoryMB: 16384}, HostConfig{})
+	ctx := context.Background()
+	assigned := 1
+	poll := func() { c.HandleDesiredRunnerCount(ctx, assigned) }
+	assignedAt := clk.Now()
+	poll()
+	for _, at := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
+		clk.AfterFunc(at, func() { assigned = 0; poll() })
+		clk.AfterFunc(at+time.Second, func() { assigned = 1; poll() })
+	}
+	for at := 50 * time.Second; at < time.Hour; at += 50 * time.Second {
+		clk.AfterFunc(at, poll)
+	}
+	largeGranted := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, r := range c.runners {
+			if r.getState() != stateDone && granted(r.request) {
+				return true
+			}
+		}
+		return false
+	}
+	for !largeGranted() && clk.step(assignedAt.Add(time.Hour)) {
+		started()
+	}
+	waited := clk.Now().Sub(assignedAt)
+	if !largeGranted() || waited > holdAfter+smallRun {
+		t.Fatalf("the large job started %s after its first assignment, past hold_after plus the longest small job:\n%s",
+			waited, logs.String())
+	}
+	t.Logf("the large job started %s after its first assignment", waited)
 }

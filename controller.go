@@ -293,7 +293,10 @@ func (c *poolController) active() int {
 	return n
 }
 
-// reconcile starts or retires runners so their count matches demand.
+// reconcile starts runners up to desired at once, and retires runners only
+// down to what keepFor says: after a drop in demand, they stay for
+// takeBackGrace in case it was a take-back. A pool whose VM no longer fits an
+// empty host retires them down to desired at once.
 func (c *poolController) reconcile(ctx context.Context, desired int, need Demand) {
 	c.mu.Lock()
 	var pending, idle []*runner

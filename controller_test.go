@@ -70,9 +70,8 @@ func TestPoolScaleDownKeepsOldestWaiting(t *testing.T) {
 	h.mu.Lock()
 	oldest := h.waiting[0]
 	h.mu.Unlock()
-	// The surplus goes once it has lasted takeBackGrace.
-	c.HandleDesiredRunnerCount(ctx, 1)
-	clk.Advance(takeBackGrace)
+	// Demand never dropped, so nothing waits out takeBackGrace: the
+	// over-assigned VM goes at once, the newest first.
 	if got, _ := c.HandleDesiredRunnerCount(ctx, 1); got != 1 {
 		t.Fatalf("desired %d, want 1", got)
 	}
@@ -85,13 +84,16 @@ func TestPoolScaleDownKeepsOldestWaiting(t *testing.T) {
 	if out.last != 1 {
 		t.Fatalf("capacity %d right after scaling down, want 1", out.last)
 	}
-	// Down to none: once it goes, the capacity is at once the one job in
-	// hand again.
+	// Down to none: a drop, so the VM stays for takeBackGrace, then goes,
+	// and the capacity is at once the one job in hand again.
 	c.HandleDesiredRunnerCount(ctx, 0)
+	if c.active() != 1 {
+		t.Fatalf("active = %d within takeBackGrace of a drop, want 1", c.active())
+	}
 	clk.Advance(takeBackGrace)
 	c.HandleDesiredRunnerCount(ctx, 0)
-	if out.last != 1 {
-		t.Fatalf("capacity %d with nothing waiting, want 1", out.last)
+	if c.active() != 0 || out.last != 1 {
+		t.Fatalf("active %d, capacity %d after takeBackGrace; want 0, 1", c.active(), out.last)
 	}
 	h.Release(blocker.lease)
 }
@@ -222,6 +224,36 @@ func TestPoolTakeBackPastGrace(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.waiting) != 1 || !h.waiting[0].since.Equal(clk.Now()) {
 		t.Fatal("a job that comes later doesn't start a fresh wait")
+	}
+}
+
+// A pool whose VM stops fitting an empty host, pulling its image again having
+// grown its disk past the disk budget, lets its waiting VMs go at once: no
+// job can come back for them.
+func TestPoolThatStopsFittingKeepsNothing(t *testing.T) {
+	const image = "ghcr.io/example/ubuntu:24.04"
+	tart := fakeTart(t, listed(image, `"Disk":80,"Size":20`))
+	clk := newFakeClock()
+	h := newHost(HostBudget{MemoryMB: 4608, VCPUs: 32, DiskBytes: 300e9, MacOSVMs: 2}, 10*time.Minute, slog.New(slog.DiscardHandler), clk)
+	h.Request("other", Demand{MemoryMB: 4608, CPU: 1, DiskBytes: 1}) // the host is full
+	hostCfg := HostConfig{VMOverheadMB: 512, DiskBudgetGB: 300}
+	c, _, _ := testPool(t, h, Pool{Name: "small", OS: "linux", Image: image, CPU: 2, MemoryMB: 4096}, hostCfg)
+	c.tart = tart
+	ctx := context.Background()
+	c.HandleDesiredRunnerCount(ctx, 1)
+	if c.active() != 1 {
+		t.Fatalf("active = %d, want the job in hand", c.active())
+	}
+	list := filepath.Join(filepath.Dir(tart.Bin), "list.json")
+	if err := os.WriteFile(list, []byte(listed(image, `"Disk":400,"Size":20`)), 0o644); err != nil { // pulled again, bigger
+		t.Fatal(err)
+	}
+	c.HandleDesiredRunnerCount(ctx, 1)
+	h.mu.Lock()
+	waiting := len(h.waiting)
+	h.mu.Unlock()
+	if c.active() != 0 || waiting != 0 {
+		t.Fatalf("active %d, waiting %d once the VM can't fit; want 0, 0 at once", c.active(), waiting)
 	}
 }
 
