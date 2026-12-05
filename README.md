@@ -487,10 +487,10 @@ macOS image above is 140 GB). Each VM also keeps a log on the Mac's own
 disk, outside its VM disk, which the controller caps at 16 MiB however much
 the VM prints. With `disk_budget_gb` set, each VM is charged the most its
 disk can grow to, that size, and no more VMs start than the budget holds;
-the log's 16 MiB isn't counted. Left at 0, nothing
-stops VMs filling the disk, so `check` and the controller at start warn when
-the most VMs the budgets allow, each at its disk's size, plus room to pull
-the images again, is more than Tart's disk has free.
+the log's 16 MiB isn't counted. Left at 0, nothing stops VMs filling the
+disk, so `check` and the controller at start warn when the most VMs the
+budgets allow, each at its disk's size, plus room to pull the images again,
+is more than Tart's disk has free.
 
 With the example pools (macOS 3 vCPU / 7 GB, Ubuntu 2 vCPU / 8 GB) and the
 default overhead, across all deployments:
