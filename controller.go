@@ -375,11 +375,12 @@ func (c *poolController) reconcile(ctx context.Context, desired int, need Demand
 func (c *poolController) spawn(need Demand) {
 	suffix := make([]byte, 4)
 	_, _ = rand.Read(suffix)
-	name := vmName(c.prefix, c.deployment, c.pool.Name, hex.EncodeToString(suffix))
+	name := runnerName(c.pool.Name, hex.EncodeToString(suffix))
 
 	ctx, cancel := context.WithCancel(c.runnersCtx)
 	r := &runner{
 		name:      name,
+		vm:        vmName(c.prefix, c.deployment, name),
 		cancel:    cancel,
 		finished:  make(chan struct{}),
 		completed: make(chan struct{}),
@@ -442,22 +443,47 @@ func (c *poolController) drain(timeout time.Duration) {
 	c.wg.Wait()
 }
 
-// vmName is both the Tart VM's and the GitHub runner's name:
-// <prefix>-<deployment>-<pool>-<random>. Deployment names have no dashes, so
-// the deployment can be read back from a leftover VM's name.
-func vmName(prefix, deployment, pool, suffix string) string {
-	return fmt.Sprintf("%s-%s-%s-%s", prefix, deployment, pool, suffix)
+// maxRunnerName is the longest runner name GitHub is taken to accept. It is
+// presumed, not documented: GitHub documents 64 characters for its hosted
+// runners' names.
+const maxRunnerName = 64
+
+// runnerName is a runner's name on GitHub: <pool>-<random>, the random part
+// 8 hex digits.
+func runnerName(pool, suffix string) string {
+	return pool + "-" + suffix
 }
 
-// vmDeployment returns the deployment a VM name belongs to, and whether the
-// name has this controller's prefix at all.
-func vmDeployment(prefix, name string) (string, bool) {
+// runnerNameLen is how long the names of a pool's runners are.
+func runnerNameLen(pool string) int {
+	return len(runnerName(pool, "01234567"))
+}
+
+// vmName is the Tart VM's and its log's name: <prefix>-<deployment>-<runner>.
+// Deployment names have no dashes, so the deployment, and the runner's name,
+// can be read back from a leftover VM's name.
+func vmName(prefix, deployment, runner string) string {
+	return fmt.Sprintf("%s-%s-%s", prefix, deployment, runner)
+}
+
+// vmDeployment returns the deployment a VM name belongs to and the runner name
+// in it, and whether the name has this controller's prefix at all.
+func vmDeployment(prefix, name string) (deployment, runner string, ours bool) {
 	rest, ok := strings.CutPrefix(name, prefix+"-")
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	deployment, _, _ := strings.Cut(rest, "-")
-	return deployment, true
+	deployment, runner, _ = strings.Cut(rest, "-")
+	return deployment, runner, true
+}
+
+// leftoverRunnerNames are the names a leftover VM's runner may be registered
+// under: its own, and the whole VM name, which earlier versions registered.
+func leftoverRunnerNames(prefix, vm string) []string {
+	if _, runner, ours := vmDeployment(prefix, vm); ours && runner != "" {
+		return []string{runner, vm}
+	}
+	return []string{vm}
 }
 
 // cleanupLeftovers deletes VMs left behind by a previous run (a crash, a
@@ -470,7 +496,7 @@ func cleanupLeftovers(ctx context.Context, log *slog.Logger, tart *Tart, clients
 		return err
 	}
 	for _, vm := range vms {
-		deployment, ours := vmDeployment(prefix, vm.Name)
+		deployment, _, ours := vmDeployment(prefix, vm.Name)
 		if !ours {
 			continue
 		}
@@ -483,12 +509,21 @@ func cleanupLeftovers(ctx context.Context, log *slog.Logger, tart *Tart, clients
 		if client == nil {
 			continue
 		}
-		if ref, err := client.GetRunnerByName(ctx, vm.Name); err == nil && ref != nil {
-			if err := client.RemoveRunner(ctx, int64(ref.ID)); err != nil {
-				log.Warn("Failed to remove leftover runner", slog.String("runner", vm.Name), slog.Any("error", err))
+		for _, runner := range leftoverRunnerNames(prefix, vm.Name) {
+			ref, err := client.GetRunnerByName(ctx, runner)
+			if err != nil {
+				if !isNotFound(err) {
+					log.Warn("Failed to look up leftover runner", slog.String("runner", runner), slog.Any("error", err))
+				}
+				continue
 			}
-		} else if err != nil && !isNotFound(err) {
-			log.Warn("Failed to look up leftover runner", slog.String("runner", vm.Name), slog.Any("error", err))
+			if ref == nil {
+				continue
+			}
+			if err := client.RemoveRunner(ctx, int64(ref.ID)); err != nil {
+				log.Warn("Failed to remove leftover runner", slog.String("runner", runner), slog.Any("error", err))
+			}
+			break
 		}
 	}
 	return nil

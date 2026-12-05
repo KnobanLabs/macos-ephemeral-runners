@@ -34,7 +34,7 @@ func TestServeChecksSoftnetBeforeEachIsolatedVM(t *testing.T) {
 		tart: &Tart{Bin: tart},
 		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	r := &runner{name: "eph-test", request: c.host.Request("acme/test", Demand{MemoryMB: 1024, CPU: 1})}
+	r := &runner{name: "test-1a2b3c4d", vm: "eph-acme-test-1a2b3c4d", request: c.host.Request("acme/test", Demand{MemoryMB: 1024, CPU: 1})}
 	err := c.serve(context.Background(), c.log, r)
 	if err == nil || !strings.Contains(err.Error(), "setuid") || !strings.Contains(err.Error(), "sudo chmod u+s") {
 		t.Fatalf("serve = %v, want the setuid error with its fix", err)

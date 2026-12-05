@@ -320,9 +320,14 @@ Install each deployment; the one controller serves them all:
 
 - **Shared:** the budgets, the 2-VM macOS cap and the images. Whichever org
   has jobs waiting gets the capacity, as [Capacity](#capacity) describes.
-- **Separate:** GitHub App, key, pools and `job_timeout`. VM and runner names
-  include the deployment (`eph-acme-tart-ubuntu-arm64-1a2b3c4d`), so each org only
-  ever sees its own runners.
+- **Separate:** GitHub App, key, pools and `job_timeout`. Each org only ever
+  sees its own runners. A VM and its log are named after the deployment,
+  pool and a random suffix (`eph-acme-tart-ubuntu-arm64-1a2b3c4d`); its
+  runner registers on GitHub without the prefix and deployment
+  (`tart-ubuntu-arm64-1a2b3c4d`), which keeps runner names within GitHub's
+  limit, presumed to be 64 characters like those of its hosted runners. So a
+  pool's name may be at most 55 characters: `check` and `validate-config`
+  refuse a longer one.
 - **Pool names** only need to be unique within an org. Two deployments can't
   register the same pool for the same org; `install.sh` rejects that.
 - **Removing one** stops serving it and deletes its scale sets from GitHub;

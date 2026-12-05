@@ -370,6 +370,9 @@ func (d *Deployment) Validate() error {
 			errs = append(errs, fmt.Errorf("pool %q: duplicate name", p.Name))
 		}
 		seen[p.Name] = true
+		if n := runnerNameLen(p.Name); p.Name != "" && n > maxRunnerName {
+			errs = append(errs, fmt.Errorf("pool %q: its runners' names would be %d characters (the name plus 9), past the %d GitHub is taken to allow", p.Name, n, maxRunnerName))
+		}
 		// With labels, they are all a workflow can name the pool by, so each
 		// must be usable.
 		for i, l := range p.Labels {
