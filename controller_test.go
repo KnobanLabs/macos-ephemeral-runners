@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -12,6 +14,230 @@ import (
 
 	"github.com/actions/scaleset"
 )
+
+// fakeScaleSets stands in for GitHub's scale set API, as it behaves: an
+// update is accepted and keeps the labels as they were. With nameOnly, a
+// create keeps only the name as a label, as a server without custom labels
+// does.
+type fakeScaleSets struct {
+	sets     map[string]*scaleset.RunnerScaleSet
+	nextID   int
+	nameOnly bool
+	calls    []string
+}
+
+func (f *fakeScaleSets) GetRunnerScaleSet(_ context.Context, _ int, name string) (*scaleset.RunnerScaleSet, error) {
+	f.calls = append(f.calls, "get")
+	if s, ok := f.sets[name]; ok {
+		c := *s
+		return &c, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeScaleSets) GetRunnerScaleSetByID(_ context.Context, id int) (*scaleset.RunnerScaleSet, error) {
+	f.calls = append(f.calls, "getByID")
+	for _, s := range f.sets {
+		if s.ID == id {
+			c := *s
+			return &c, nil
+		}
+	}
+	return nil, errors.New("not found")
+}
+
+func (f *fakeScaleSets) CreateRunnerScaleSet(_ context.Context, s *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error) {
+	f.calls = append(f.calls, "create")
+	f.nextID++
+	c := *s
+	c.ID = f.nextID
+	if f.nameOnly {
+		c.Labels = []scaleset.Label{{Name: s.Name}}
+	}
+	f.sets[s.Name] = &c
+	r := c
+	return &r, nil
+}
+
+func (f *fakeScaleSets) DeleteRunnerScaleSet(_ context.Context, id int) error {
+	f.calls = append(f.calls, "delete")
+	for name, s := range f.sets {
+		if s.ID == id {
+			delete(f.sets, name)
+			return nil
+		}
+	}
+	return errors.New("no such scale set")
+}
+
+// UpdateRunnerScaleSet isn't in scaleSetClient; it is here to show what an
+// update would do: accept the labels and keep the old ones.
+func (f *fakeScaleSets) UpdateRunnerScaleSet(_ context.Context, id int, s *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error) {
+	f.calls = append(f.calls, "update")
+	for _, old := range f.sets {
+		if old.ID == id {
+			c := *old
+			return &c, nil
+		}
+	}
+	return nil, errors.New("no such scale set")
+}
+
+func labelsOf(names ...string) []scaleset.Label {
+	out := make([]scaleset.Label, len(names))
+	for i, n := range names {
+		out[i] = scaleset.Label{Name: n, Type: "System"}
+	}
+	return out
+}
+
+// The scale set ends up with the config's labels in every case, GitHub
+// having been asked only for what it honours: a set registered with other
+// labels is deleted and created again, never updated, and a set that comes
+// back without the labels asked for is an error.
+func TestEnsureScaleSet(t *testing.T) {
+	pool := Pool{Name: "acme-small-7c1e", Labels: []string{"acme-small", "acme-default"}}
+	recreate := []string{"get", "delete", "create", "getByID"}
+	for _, c := range []struct {
+		name      string
+		existing  []scaleset.Label // nil: no scale set yet
+		otherName string           // the set GitHub returns has another name
+		otherGrp  bool             // ... or is in another runner group
+		noGroup   bool             // ... or carries no runner group
+		assigned  int
+		busy      int  // runners GitHub counts as busy on the set
+		running   int  // jobs GitHub counts as running on it
+		nilStats  bool // GitHub gives no statistics
+		nameOnly  bool
+		calls     []string
+		wantErr   string
+		notKept   bool // the error is errLabelsNotKept
+	}{
+		{name: "absent: created", calls: []string{"get", "create", "getByID"}},
+		{name: "same labels: left alone", existing: labelsOf("acme-default", "acme-small"), calls: []string{"get"}},
+		{name: "same labels in other case: left alone", existing: labelsOf("ACME-default", "acme-Small"), calls: []string{"get"}},
+		{name: "other labels: re-created", existing: labelsOf("acme-small-7c1e", "acme-small"), calls: recreate},
+		{name: "other labels, jobs assigned: re-created, and said", existing: labelsOf("acme-tiny"), assigned: 2, calls: recreate},
+		{name: "custom labels not kept on create: an error", nameOnly: true,
+			calls: []string{"get", "create", "getByID"}, wantErr: "may not allow custom labels", notKept: true},
+		{name: "custom labels not kept on re-create: an error", existing: labelsOf("acme-tiny"), nameOnly: true,
+			calls: recreate, wantErr: "may not allow custom labels", notKept: true},
+		{name: "another set by name: not deleted", existing: labelsOf("acme-tiny"), otherName: "acme-small",
+			calls: []string{"get"}, wantErr: "not deleting it"},
+		{name: "another group's set: not deleted", existing: labelsOf("acme-tiny"), otherGrp: true,
+			calls: []string{"get"}, wantErr: "not deleting it"},
+		{name: "no group in the response: taken as the one looked up", existing: labelsOf("acme-tiny"), noGroup: true,
+			calls: recreate},
+		{name: "busy runners: not deleted", existing: labelsOf("acme-tiny"), busy: 1,
+			calls: []string{"get"}, wantErr: "has 1 busy runners and 0 running jobs"},
+		{name: "running jobs: not deleted", existing: labelsOf("acme-tiny"), running: 2,
+			calls: []string{"get"}, wantErr: "has 0 busy runners and 2 running jobs"},
+		{name: "no statistics: re-created, with a warning", existing: labelsOf("acme-tiny"), nilStats: true, calls: recreate},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeScaleSets{sets: map[string]*scaleset.RunnerScaleSet{}, nextID: 10, nameOnly: c.nameOnly}
+			if c.existing != nil {
+				name, group := pool.Name, 1
+				if c.otherName != "" {
+					name = c.otherName
+				}
+				if c.otherGrp {
+					group = 2
+				}
+				if c.noGroup {
+					group = 0
+				}
+				st := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: c.assigned, TotalBusyRunners: c.busy, TotalRunningJobs: c.running}
+				if c.nilStats {
+					st = nil
+				}
+				// Stored under the pool's name: what a lookup by it returns.
+				f.sets[pool.Name] = &scaleset.RunnerScaleSet{ID: 7, Name: name, RunnerGroupID: group, Labels: c.existing, Statistics: st}
+			}
+			var logs bytes.Buffer
+			got, err := ensureScaleSet(context.Background(), f, slog.New(slog.NewTextHandler(&logs, nil)), testGuard(t), 1, pool)
+			if !slices.Equal(f.calls, c.calls) {
+				t.Errorf("calls = %v, want %v", f.calls, c.calls)
+			}
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) || errors.Is(err, errLabelsNotKept) != c.notKept {
+					t.Fatalf("err = %v, want %q (labels not kept: %v)", err, c.wantErr, c.notKept)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := labelNames(f.sets[pool.Name].Labels)
+			if c.existing == nil || slices.Contains(c.calls, "delete") {
+				want = []string{"acme-default", "acme-small"}
+			}
+			if !sameLabels(got.Labels, labelsOf("acme-default", "acme-small")) || !slices.Equal(labelNames(f.sets[pool.Name].Labels), want) {
+				t.Fatalf("returned %v, GitHub holds %v; want %v", labelNames(got.Labels), labelNames(f.sets[pool.Name].Labels), want)
+			}
+			recreated := strings.Contains(logs.String(), "Re-creating the scale set") && strings.Contains(logs.String(), `re-created with its new labels" name=acme-small-7c1e oldID=7 newID=11`)
+			if recreated != slices.Contains(c.calls, "delete") {
+				t.Errorf("recreation logged %v:\n%s", recreated, logs.String())
+			}
+			if said := strings.Contains(logs.String(), "assignedJobs=2"); said != (c.assigned > 0) {
+				t.Errorf("assigned jobs logged %v:\n%s", said, logs.String())
+			}
+			if warned := strings.Contains(logs.String(), "level=WARN msg=\"GitHub gave no statistics"); warned != c.nilStats {
+				t.Errorf("missing statistics warned %v:\n%s", warned, logs.String())
+			}
+		})
+	}
+}
+
+// What an update does, which is why ensureScaleSet never relies on one: the
+// labels stay as they were.
+func TestScaleSetUpdateKeepsLabels(t *testing.T) {
+	f := &fakeScaleSets{sets: map[string]*scaleset.RunnerScaleSet{
+		"p": {ID: 7, Name: "p", Labels: labelsOf("old")},
+	}}
+	got, _ := f.UpdateRunnerScaleSet(context.Background(), 7, &scaleset.RunnerScaleSet{Name: "p", Labels: labelsOf("new")})
+	if !slices.Equal(labelNames(got.Labels), []string{"old"}) {
+		t.Fatalf("the fake should keep the old labels, as GitHub does; got %v", labelNames(got.Labels))
+	}
+}
+
+// A failed delete stops the start, rather than carrying on with old labels.
+func TestEnsureScaleSetDeleteFails(t *testing.T) {
+	f := &deleteFails{&fakeScaleSets{sets: map[string]*scaleset.RunnerScaleSet{
+		"p": {ID: 7, Name: "p", RunnerGroupID: 1, Labels: labelsOf("old")},
+	}}}
+	pool := Pool{Name: "p", Labels: []string{"new"}}
+	if _, err := ensureScaleSet(context.Background(), f, slog.New(slog.DiscardHandler), testGuard(t), 1, pool); err == nil || !strings.Contains(err.Error(), "delete scale set") {
+		t.Fatalf("err = %v", err)
+	}
+	if slices.Contains(f.calls, "create") {
+		t.Fatal("created a scale set after its delete failed")
+	}
+}
+
+// What check says of a pool's scale set, without changing anything.
+func TestScaleSetState(t *testing.T) {
+	pool := Pool{Name: "p", Labels: []string{"new"}}
+	for _, c := range []struct {
+		ss   *scaleset.RunnerScaleSet
+		want string
+	}{
+		{nil, `state="will be created on first run" configLabels=[new]`},
+		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("new")}, `state=exists id=7 labels=[new]`},
+		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("old")},
+			`state="labels differ: the set will be re-created at the next start" id=7 labels=[old] configLabels=[new]`},
+	} {
+		var out bytes.Buffer
+		slog.New(slog.NewTextHandler(&out, nil)).Info("Scale set", scaleSetState(c.ss, pool)...)
+		if !strings.Contains(out.String(), c.want) {
+			t.Errorf("got %s, want %s", strings.TrimSpace(out.String()), c.want)
+		}
+	}
+}
+
+type deleteFails struct{ *fakeScaleSets }
+
+func (d *deleteFails) DeleteRunnerScaleSet(context.Context, int) error { return errors.New("refused") }
 
 // A pool with labels registers them alone, so its name isn't one of them; a
 // pool without labels registers its name. A scale set registered the old

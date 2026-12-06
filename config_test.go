@@ -94,6 +94,46 @@ func TestLoadConfigRejectsSameScaleSetTwice(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "both define pool") {
 		t.Fatalf("expected duplicate scale set error, got %v", err)
 	}
+	// A pool name differing only in case is the same scale set to GitHub,
+	// in any runner group.
+	other := strings.ReplaceAll(deploymentTOML("https://github.com/acme"), `name = "ubuntu-arm"`, `name = "Ubuntu-ARM"`)
+	other = strings.Replace(other, `[github_app]`, "runner_group = \"other\"\n[github_app]", 1)
+	dir = writeConfigDir(t, "", map[string]string{"one": deploymentTOML("https://github.com/acme"), "two": other})
+	if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "both define pool") {
+		t.Fatalf("expected a duplicate scale set error for a name differing in case, got %v", err)
+	}
+}
+
+// Pool names are what a runner name may hold, since a name also goes into
+// the scale set lookup's query unescaped.
+func TestPoolNames(t *testing.T) {
+	for name, ok := range map[string]bool{
+		"tart-ubuntu-arm64":                true,
+		"acme-macos-arm64-cpu4-ram16-7c1e": true,
+		"acme_ubuntu.arm64":                true,
+		"Acme-Ubuntu":                      true,
+		"-starts-with-dash":                false,
+		".starts-with-dot":                 false,
+		"build#2":                          false,
+		"a&b":                              false,
+		"with space":                       false,
+		"slash/name":                       false,
+	} {
+		body := deploymentTOML("https://github.com/acme") + "\n[[pool]]\nname = \"" + name + "\"\nos = \"linux\"\nimage = \"ghcr.io/example/ubuntu:24.04\"\ncpu = 2\nmemory_mb = 4096\n"
+		_, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": body}))
+		if got := err == nil; got != ok {
+			t.Errorf("pool name %q: accepted %v, want %v (%v)", name, got, ok, err)
+		}
+	}
+}
+
+// Two pools of one deployment whose names differ only in case are the same
+// scale set.
+func TestPoolNamesDifferingInCase(t *testing.T) {
+	body := deploymentTOML("https://github.com/acme") + "\n[[pool]]\nname = \"UBUNTU-ARM\"\nos = \"linux\"\nimage = \"ghcr.io/example/ubuntu:24.04\"\ncpu = 2\nmemory_mb = 4096\n"
+	if _, err := LoadConfig(writeConfigDir(t, "", map[string]string{"acme": body})); err == nil || !strings.Contains(err.Error(), "duplicate name") {
+		t.Fatalf("got %v", err)
+	}
 }
 
 func TestLoadConfigRejectsBadDeploymentName(t *testing.T) {

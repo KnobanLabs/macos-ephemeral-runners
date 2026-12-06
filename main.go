@@ -93,6 +93,9 @@ func main() {
 	}
 	if err != nil {
 		log.Error("Exiting", slog.Any("error", err))
+		if errors.Is(err, errLabelsNotKept) || errors.Is(err, errRecreateHeld) {
+			os.Exit(exitLabelsNotKept)
+		}
 		os.Exit(1)
 	}
 }
@@ -228,7 +231,7 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			return fmt.Errorf("deployment %q: %w", d.Name, err)
 		}
 		for _, pool := range d.Pools {
-			ss, err := ensureScaleSet(ctx, client, groupID, pool)
+			ss, err := ensureScaleSet(ctx, client, log.With(slog.String("deployment", d.Name)), newRecreateGuard(d.Name), groupID, pool)
 			if err != nil {
 				return fmt.Errorf("deployment %q: %w", d.Name, err)
 			}
@@ -335,24 +338,30 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			if err != nil {
 				return fmt.Errorf("deployment %q: GitHub API check failed: %w", d.Name, err)
 			}
-			// The labels GitHub holds are what runs-on can name; the
-			// controller makes them the config's when it starts.
-			want := labelNames(scaleSetLabels(p))
-			attrs := []any{slog.String("deployment", d.Name), slog.String("name", p.Name)}
-			switch {
-			case ss == nil:
-				attrs = append(attrs, slog.String("state", "will be created on first run"), slog.Any("configLabels", want))
-			case !sameLabels(ss.Labels, scaleSetLabels(p)):
-				attrs = append(attrs, slog.String("state", "exists; its labels change on the next start"), slog.Int("id", ss.ID),
-					slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want))
-			default:
-				attrs = append(attrs, slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels)))
-			}
+			attrs := append([]any{slog.String("deployment", d.Name), slog.String("name", p.Name)}, scaleSetState(ss, p)...)
+			attrs = append(attrs, newRecreateGuard(d.Name).state(p.Name)...)
 			log.Info("Scale set", attrs...)
 		}
 	}
 	log.Info("Config OK")
 	return nil
+}
+
+// scaleSetState is what check says of pool p's scale set ss, nil if it
+// doesn't exist yet. The labels GitHub holds are what runs-on can name; the
+// controller makes them the config's at its next start by re-creating the
+// set (ensureScaleSet).
+func scaleSetState(ss *scaleset.RunnerScaleSet, p Pool) []any {
+	want := labelNames(scaleSetLabels(p))
+	switch {
+	case ss == nil:
+		return []any{slog.String("state", "will be created on first run"), slog.Any("configLabels", want)}
+	case !sameLabels(ss.Labels, scaleSetLabels(p)):
+		return []any{slog.String("state", "labels differ: the set will be re-created at the next start"), slog.Int("id", ss.ID),
+			slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want)}
+	default:
+		return []any{slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels))}
+	}
 }
 
 func cleanup(ctx context.Context, cfg *Config, log *slog.Logger) error {

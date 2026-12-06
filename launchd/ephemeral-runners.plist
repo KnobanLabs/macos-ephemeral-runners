@@ -23,6 +23,14 @@
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>
+	<!--
+	  Restart after every exit, at most every 30 s. A start that a scale
+	  set's re-create guard holds exits 3 and is held again when it comes
+	  back: the controller's guard is what stops it deleting the set twice,
+	  not launchd, which only slows the restarts. Keep KeepAlive a plain
+	  true, with no condition on the exit status, and ThrottleInterval at
+	  30 or more.
+	-->
 	<key>KeepAlive</key>
 	<true/>
 	<key>ThrottleInterval</key>

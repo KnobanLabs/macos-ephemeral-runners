@@ -98,9 +98,11 @@ type capacitySetter interface{ SetMaxRunners(count int) }
 
 var _ listener.Scaler = (*poolController)(nil)
 
-// ensureScaleSet finds the pool's scale set or creates it, and keeps its
-// labels in sync with the config.
-func ensureScaleSet(ctx context.Context, client *scaleset.Client, groupID int, pool Pool) (*scaleset.RunnerScaleSet, error) {
+// ensureScaleSet finds the pool's scale set or creates it. A set whose labels
+// differ from the config's is deleted and created again, and the labels
+// GitHub then holds are checked: a mismatch is an error. It never deletes a
+// set in use, nor one guard holds back.
+func ensureScaleSet(ctx context.Context, client scaleSetClient, log *slog.Logger, guard recreateGuard, groupID int, pool Pool) (*scaleset.RunnerScaleSet, error) {
 	labels := scaleSetLabels(pool)
 	want := &scaleset.RunnerScaleSet{
 		Name:          pool.Name,
@@ -113,13 +115,91 @@ func ensureScaleSet(ctx context.Context, client *scaleset.Client, groupID int, p
 	if err != nil {
 		return nil, fmt.Errorf("look up scale set %q: %w", pool.Name, err)
 	}
-	if existing == nil {
-		return client.CreateRunnerScaleSet(ctx, want)
+	if existing != nil && sameLabels(existing.Labels, labels) {
+		return existing, nil
 	}
-	if !sameLabels(existing.Labels, labels) {
-		return client.UpdateRunnerScaleSet(ctx, existing.ID, want)
+	if existing != nil {
+		// Deleting is only ever for the set asked for: this pool's name
+		// in this deployment's runner group. The lookup is by group, so a
+		// response without the group is taken as this one.
+		if !strings.EqualFold(existing.Name, pool.Name) || (existing.RunnerGroupID != 0 && existing.RunnerGroupID != groupID) {
+			return nil, fmt.Errorf("look up scale set %q in runner group %d: got %q in group %d; not deleting it",
+				pool.Name, groupID, existing.Name, existing.RunnerGroupID)
+		}
+		// This Mac's own VMs are gone at its start, so runners or jobs
+		// still on the set are another host's, or are finishing.
+		if st := existing.Statistics; st == nil {
+			log.Warn("GitHub gave no statistics for the scale set, so whether it is in use is unknown", slog.String("name", pool.Name))
+		} else if st.TotalBusyRunners > 0 || st.TotalRunningJobs > 0 {
+			return nil, fmt.Errorf("scale set %q has %d busy runners and %d running jobs; another host may serve this name, or they are still finishing. Not deleting it",
+				pool.Name, st.TotalBusyRunners, st.TotalRunningJobs)
+		}
+		if err := guard.check(pool.Name, labelNames(labels)); err != nil {
+			return nil, err
+		}
+		// GitHub accepts an update of a scale set's labels and keeps
+		// the old ones, so the set is deleted and made again.
+		attrs := []any{slog.String("name", pool.Name), slog.Int("id", existing.ID),
+			slog.Any("labels", labelNames(existing.Labels)), slog.Any("configLabels", labelNames(labels))}
+		if st := existing.Statistics; st != nil && st.TotalAssignedJobs > 0 {
+			// What becomes of jobs assigned to a deleted set isn't
+			// documented: say how many there are.
+			attrs = append(attrs, slog.Int("assignedJobs", st.TotalAssignedJobs))
+		}
+		log.Warn("Re-creating the scale set to change its labels", attrs...)
+		// Recorded first, so a start that fails anywhere after the
+		// delete still holds the next one.
+		if err := guard.recreating(pool.Name, existing.ID, labelNames(labels)); err != nil {
+			return nil, fmt.Errorf("record the re-create of scale set %q before deleting it: %w; not deleting it", pool.Name, err)
+		}
+		if err := client.DeleteRunnerScaleSet(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("delete scale set %q to change its labels: %w", pool.Name, err)
+		}
 	}
-	return existing, nil
+	made, err := client.CreateRunnerScaleSet(ctx, want)
+	if err != nil {
+		return nil, fmt.Errorf("create scale set %q: %w", pool.Name, err)
+	}
+	// What GitHub holds for the set just made, read back: a server without
+	// custom labels keeps only the name.
+	created, err := client.GetRunnerScaleSetByID(ctx, made.ID)
+	if err != nil {
+		return nil, fmt.Errorf("look up scale set %q (id %d) after creating it: %w", pool.Name, made.ID, err)
+	}
+	if created == nil {
+		return nil, fmt.Errorf("scale set %q (id %d) not found after creating it", pool.Name, made.ID)
+	}
+	if !sameLabels(created.Labels, labels) {
+		if err := guard.block(pool.Name, created.ID, labelNames(labels)); err != nil {
+			log.Error("Can't record that the scale set's labels weren't kept", slog.String("name", pool.Name), slog.Any("error", err))
+		}
+		return nil, fmt.Errorf("%w: scale set %q holds labels %v after creating it with %v; the server may not allow custom labels",
+			errLabelsNotKept, pool.Name, labelNames(created.Labels), labelNames(labels))
+	}
+	if existing != nil {
+		if err := guard.recreated(pool.Name, created.ID, labelNames(labels)); err != nil {
+			log.Error("Can't record the scale set's re-creation", slog.String("name", pool.Name), slog.Any("error", err))
+		}
+		log.Info("Scale set re-created with its new labels", slog.String("name", pool.Name),
+			slog.Int("oldID", existing.ID), slog.Int("newID", created.ID), slog.Any("labels", labelNames(created.Labels)))
+	}
+	return created, nil
+}
+
+// errLabelsNotKept means GitHub doesn't hold a scale set's labels as created.
+// Starting again would delete and create the set again with the same result,
+// so the controller exits with exitLabelsNotKept. launchd restarts it all the
+// same, so the re-create guard, not the supervisor, is what stops a loop.
+var errLabelsNotKept = errors.New("labels not kept")
+
+const exitLabelsNotKept = 3
+
+// scaleSetClient is the part of GitHub's scale set API ensureScaleSet uses.
+type scaleSetClient interface {
+	GetRunnerScaleSet(ctx context.Context, runnerGroupID int, runnerScaleSetName string) (*scaleset.RunnerScaleSet, error)
+	GetRunnerScaleSetByID(ctx context.Context, runnerScaleSetID int) (*scaleset.RunnerScaleSet, error)
+	CreateRunnerScaleSet(ctx context.Context, runnerScaleSet *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
+	DeleteRunnerScaleSet(ctx context.Context, runnerScaleSetID int) error
 }
 
 // scaleSetLabels are the labels the pool's scale set registers, which
@@ -146,8 +226,10 @@ func labelNames(ls []scaleset.Label) []string {
 	return out
 }
 
+// sameLabels compares label names ignoring case, as runs-on matches them, so
+// a server that changes a label's case doesn't make its set look changed.
 func sameLabels(a, b []scaleset.Label) bool {
-	return slices.Equal(labelNames(a), labelNames(b))
+	return sameLabelNames(labelNames(a), labelNames(b))
 }
 
 // listen polls the scale set's message queue until ctx is done, opening a
