@@ -54,7 +54,7 @@ func TestRecreateHeldForAnHour(t *testing.T) {
 	}
 	now = now.Add(30 * time.Minute)
 	err := start("c")
-	if !errors.Is(err, errRecreateHeld) || !strings.Contains(err.Error(), "was re-created at 2026-01-05T12:00:00Z") {
+	if !errors.Is(err, errRecreateHeld) || !strings.Contains(err.Error(), "was re-created, or a re-create was attempted, at 2026-01-05T12:00:00Z") {
 		t.Fatalf("err = %v, want a hold", err)
 	}
 	if slices.Contains(f.calls, "delete") {

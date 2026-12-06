@@ -112,7 +112,7 @@ func (g recreateGuard) check(pool string, want []string) error {
 }
 
 func (g recreateGuard) held(pool string, at time.Time, path string) error {
-	return fmt.Errorf("%w: scale set %q was re-created at %s (or its labels weren't kept); remove %s to allow another re-create",
+	return fmt.Errorf("%w: scale set %q was re-created, or a re-create was attempted, at %s (or its labels weren't kept); remove %s to allow another re-create",
 		errRecreateHeld, pool, at.UTC().Format(time.RFC3339), path)
 }
 
