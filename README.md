@@ -86,8 +86,47 @@ has labels must add the name to `labels`. Do that, or move such workflows
 to a label, before updating a Mac from a version that also registered the
 name: jobs queued under a name that stops being a label wait for a runner
 nobody serves. `ephemeral-runners check`, which `install.sh` runs, prints
-the labels GitHub holds for each pool's scale set, and which change on the
-controller's next start.
+the labels GitHub holds for each pool's scale set; for one whose labels
+differ from the config's it says "labels differ: the set will be re-created
+at the next start". It also prints the busy runners, running jobs and
+assigned jobs GitHub counts on the set, or `statistics=none` if the lookup
+gave none.
+
+GitHub keeps a scale set's labels as they were created: it accepts an update
+of them and changes nothing. So when a pool's labels change, the
+controller's next start deletes its scale set and creates it again with the
+new labels, under the same name and with a new id, and logs both ids. It
+then reads the labels GitHub holds back, and stops with an error if they
+aren't the config's (a server that doesn't allow custom labels keeps only
+the name), exiting with status 3. A Mac updating from a version that
+registered the name among a pool's labels finds them differing at its first
+start, so it re-creates every pool that has labels then too. A job still
+assigned to the old scale set has no documented fate once the set is
+deleted: it may be requeued for another set with its label, or cancelled.
+So change a pool's labels only while the Mac is drained: stop the
+controller once it has no VM (see _Stopping gracefully_ under
+[Operating](#operating)), and check afterwards that no job queued before the
+stop was cancelled. A pool whose name leaves the config is not deleted by
+the controller, which no longer knows of it: delete its scale set with
+`remove-scale-sets`.
+
+A start that would re-create a set is refused while GitHub counts busy
+runners or running jobs on it (exit 1, retried); within an hour of the
+pool's last re-create, or attempt at one, even if its delete failed (exit 3,
+held until the hour is up or you remove
+`~/Library/Application Support/ephemeral-runners/recreated/<deployment>-<pool>.record`,
+the pool's name lower-cased; the error gives the path); or after GitHub
+didn't keep its labels (exit 3, held until the pool's labels change or you
+remove its `.blocked` record there). launchd restarts the controller after
+every exit, at most every 30 seconds, and a held start is held again each
+time: the controller's own record is what stops it deleting a set twice,
+and launchd only slows the restarts. After exit 3, fix the cause, remove the
+record if you want the re-create to go ahead now, then restart the
+controller with `launchctl kickstart -k gui/$(id -u)/local.ephemeral-runners`.
+`ephemeral-runners check` shows each pool's hold. Pool names must be
+letters, digits, `.`, `-` and `_`, unique ignoring case across a Mac's
+deployments for one registration URL. A failure on one pool stops the Mac's
+other pools too, until it's fixed.
 
 For what labels route and don't separate, and how to run jobs of several
 sizes, see [Pools of several sizes](#pools-of-several-sizes).
@@ -154,10 +193,12 @@ on one and fail on the other. Set `cpu`, `memory_mb`, `free_disk_gb` and
 | Golden images | `~/.tart/cache` (about 93 GB for the default two) | pulled from ghcr.io |
 | Logs | `~/Library/Logs/ephemeral-runners.log` | no |
 | VM logs (Tart's and the runner's output) | `$TMPDIR/ephemeral-runners/<vm>.log`, one per VM, capped at 16 MiB and deleted with it | no |
+| Scale set re-create records | `~/Library/Application Support/ephemeral-runners/recreated/` | no |
 
 On GitHub, a deployment is the org's GitHub App plus one runner scale set per
 pool. The controller creates the scale sets on first run and reuses them by name
-afterwards, so workflows don't change when the Mac or the maintainer does.
+afterwards, so workflows don't change when the Mac or the maintainer does. A
+set whose labels no longer match the config is re-created, with a new id.
 
 ## Setting up a Mac
 
@@ -353,7 +394,7 @@ Install each deployment; the one controller serves them all:
 3. Delete the old Mac's keys on each app's settings page. Keys are listed by
    SHA-256 fingerprint; to see which one a Mac uses, run
    `openssl rsa -in ~/.config/ephemeral-runners/keys/<name>.pem -pubout -outform DER | openssl sha256 -binary | base64`.
-4. If repurposing the old Mac: `rm -rf ~/.tart ~/.config/ephemeral-runners ~/.local/bin/ephemeral-runners`.
+4. If repurposing the old Mac: `rm -rf ~/.tart ~/.config/ephemeral-runners ~/.local/bin/ephemeral-runners "$HOME/Library/Application Support/ephemeral-runners"`.
 
 **To a new org:** [create the GitHub App](#creating-the-github-app) there, add
 a deployment config for it, and install it alongside the old one. Keep the
