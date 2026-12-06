@@ -34,6 +34,29 @@ func TestRecreateDir(t *testing.T) {
 	}
 }
 
+// With no home directory there is nowhere to keep the records, so a
+// re-create is refused outright, before any delete, rather than read as "no
+// record".
+func TestRecreateWithoutHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	if dir := recreateDir(); dir != "" {
+		t.Fatalf("recreateDir with no home = %q, want \"\"", dir)
+	}
+	guard := newRecreateGuard("acme")
+	f := &fakeScaleSets{sets: map[string]*scaleset.RunnerScaleSet{
+		"p": {ID: 7, Name: "p", RunnerGroupID: 1, Labels: labelsOf("a")},
+	}, nextID: 10}
+	_, err := ensureScaleSet(context.Background(), f, slog.New(slog.DiscardHandler), guard, 1, Pool{Name: "p", Labels: []string{"b"}})
+	if !errors.Is(err, errNoRecreateDir) || !strings.Contains(err.Error(), "not deleting") || slices.Contains(f.calls, "delete") {
+		t.Fatalf("err %v, calls %v; want a refusal and no delete", err, f.calls)
+	}
+	var out bytes.Buffer
+	slog.New(slog.NewTextHandler(&out, nil)).Info("Scale set", guard.state("p")...)
+	if !strings.Contains(out.String(), "recreateRecordError") {
+		t.Fatalf("check doesn't say: %s", out.String())
+	}
+}
+
 // A host whose start re-creates a pool's set, then starts again with yet
 // other labels (or finds another host has changed them back), deletes
 // nothing for an hour: the record holds it, whatever restarts the

@@ -222,10 +222,15 @@ func TestScaleSetState(t *testing.T) {
 		ss   *scaleset.RunnerScaleSet
 		want string
 	}{
-		{nil, `state="will be created on first run" configLabels=[new]`},
-		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("new")}, `state=exists id=7 labels=[new]`},
+		{nil, `state="will be created on first run" configLabels=[new]` + "\n"},
+		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("new")}, `state=exists id=7 labels=[new] statistics=none`},
 		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("old")},
-			`state="labels differ: the set will be re-created at the next start" id=7 labels=[old] configLabels=[new]`},
+			`state="labels differ: the set will be re-created at the next start" id=7 labels=[old] configLabels=[new] statistics=none`},
+		// What the lookup said of the set's use, which decides whether a
+		// re-create may delete it.
+		{&scaleset.RunnerScaleSet{ID: 7, Labels: labelsOf("new"),
+			Statistics: &scaleset.RunnerScaleSetStatistic{TotalBusyRunners: 1, TotalAssignedJobs: 2}},
+			`state=exists id=7 labels=[new] busyRunners=1 runningJobs=0 assignedJobs=2`},
 	} {
 		var out bytes.Buffer
 		slog.New(slog.NewTextHandler(&out, nil)).Info("Scale set", scaleSetState(c.ss, pool)...)

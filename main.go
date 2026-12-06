@@ -357,11 +357,24 @@ func scaleSetState(ss *scaleset.RunnerScaleSet, p Pool) []any {
 	case ss == nil:
 		return []any{slog.String("state", "will be created on first run"), slog.Any("configLabels", want)}
 	case !sameLabels(ss.Labels, scaleSetLabels(p)):
-		return []any{slog.String("state", "labels differ: the set will be re-created at the next start"), slog.Int("id", ss.ID),
-			slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want)}
+		return append([]any{slog.String("state", "labels differ: the set will be re-created at the next start"), slog.Int("id", ss.ID),
+			slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want)}, scaleSetStatistics(ss)...)
 	default:
-		return []any{slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels))}
+		return append([]any{slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels))},
+			scaleSetStatistics(ss)...)
 	}
+}
+
+// scaleSetStatistics is what the lookup said of the set's use, which decides
+// whether a re-create may delete it: its counts, or statistics=none when
+// GitHub gave none.
+func scaleSetStatistics(ss *scaleset.RunnerScaleSet) []any {
+	st := ss.Statistics
+	if st == nil {
+		return []any{slog.String("statistics", "none")}
+	}
+	return []any{slog.Int("busyRunners", st.TotalBusyRunners), slog.Int("runningJobs", st.TotalRunningJobs),
+		slog.Int("assignedJobs", st.TotalAssignedJobs)}
 }
 
 func cleanup(ctx context.Context, cfg *Config, log *slog.Logger) error {

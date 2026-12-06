@@ -23,11 +23,19 @@ var errRecreateHeld = errors.New("re-create held")
 
 // recreateDir holds the re-create guard's records: per user, outside the
 // config directory (which install.sh checks a staged copy of), and kept
-// across restarts and reboots.
+// across restarts and reboots. It is "" with no home directory, which
+// check refuses.
 func recreateDir() string {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
 	return filepath.Join(home, "Library", "Application Support", "ephemeral-runners", "recreated")
 }
+
+// errNoRecreateDir means there is no home directory to keep the re-create
+// records in, so no record could hold the next start.
+var errNoRecreateDir = errors.New("no home directory for the re-create records")
 
 // recreateGuard keeps a record of each pool's last re-create in dir, so the
 // controller itself, whatever restarts it, deletes a scale set at most once
@@ -89,6 +97,9 @@ func (g recreateGuard) read(pool, path string) (*recreateRecord, error) {
 // change, which clears it; only the hour, or removing the record, clears a
 // re-create's hold.
 func (g recreateGuard) check(pool string, want []string) error {
+	if g.dir == "" {
+		return fmt.Errorf("%w; not deleting scale set %q", errNoRecreateDir, pool)
+	}
 	blocked, err := g.read(pool, g.blockedPath(pool))
 	if err != nil {
 		return err
@@ -162,6 +173,9 @@ func (g recreateGuard) write(path string, id int, labels []string) error {
 
 // state is what check says of pool's records.
 func (g recreateGuard) state(pool string) []any {
+	if g.dir == "" {
+		return []any{slog.Any("recreateRecordError", errNoRecreateDir)}
+	}
 	var attrs []any
 	if r, err := g.read(pool, g.blockedPath(pool)); err != nil {
 		attrs = append(attrs, slog.Any("recreateRecordError", err))
